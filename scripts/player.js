@@ -851,15 +851,17 @@ let streamRetryTimer = null;
 
 function startStallWatchdog() {
   clearTimeout(stallWatchdogTimer);
-  if (wasInterruptedBySystem || userPaused || !currentSong) return;
+  if (wasInterruptedBySystem || userPaused || !currentSong || activeDeck.paused) return;
+  if (getBufferedAhead(activeDeck) >= 2.0) return; // Buffered in RAM; stall is OS/hardware focus, not network
   stallWatchdogTimer = setTimeout(async () => {
     if (isBuffering && !activeDeck.paused && !userPaused && !wasInterruptedBySystem && currentSong && !isRecoveringStall) {
+      if (getBufferedAhead(activeDeck) >= 2.0) return;
       stallCount++;
 
       // Check if we have an offline cached blob for this song in storage
       try {
         const offlineUrl = await getOfflineAudioBlobUrl(currentSong);
-        if (wasInterruptedBySystem || userPaused) return;
+        if (wasInterruptedBySystem || userPaused || activeDeck.paused) return;
         if (offlineUrl && activeDeck.src !== offlineUrl) {
           const cur = activeDeck.currentTime || 0;
           activeDeck.src = offlineUrl;
@@ -1101,12 +1103,14 @@ function finalizeTransition(outgoingDeck, incomingDeck, targetSong, targetIndex,
   } catch {}
   outgoingDeck.volume = masterVolume;
 
-  // 2. Guarantee incoming deck plays at full masterVolume
+  // 2. Guarantee incoming deck plays at full masterVolume unless paused/interrupted
   incomingDeck.volume = masterVolume;
-  try {
-    const p = incomingDeck.play();
-    if (p !== undefined) p.catch(() => {});
-  } catch {}
+  if (!wasInterruptedBySystem && !userPaused) {
+    try {
+      const p = incomingDeck.play();
+      if (p !== undefined) p.catch(() => {});
+    } catch {}
+  }
 
   // 3. Swap deck pointers
   activeDeck = incomingDeck;
@@ -1354,19 +1358,68 @@ async function triggerDeckTransition(fadeSec = 0, forcedNextSong = null, forcedN
 }
 
 // ─── AUDIO FOCUS & BLUETOOTH / CALL INTERRUPTION RECOVERY ────────
-let wasInterruptedBySystem       = false;
-let needsSinkResetAfterCall      = false;
-let routeChangedDuringInterruption = false;
-let interruptedTrack             = null;
-let interruptedPosition          = 0;
-let interruptedTimestamp         = 0;
-let lastResumeTimestamp          = 0;
-let resumeDebounceTimer          = null;
-let rebindRouteTimer             = null;
-let isResumingFromInterruption   = false;
-let isRebuildingPipeline         = false;
+let wasInterruptedBySystem         = false;
+let needsSinkResetAfterCall        = false;
+let routeChangedDuringInterruption   = false;
+let interruptedTrack               = null;
+let interruptedPosition            = 0;
+let interruptedTimestamp           = 0;
+let lastResumeTimestamp            = 0;
+let lastDeviceChangeAt             = 0;
+let lastRebindAt                   = 0;
+let resumeDebounceTimer            = null;
+let rebindRouteTimer               = null;
+let isResumingFromInterruption     = false;
+let isRebuildingPipeline           = false;
+let healthMonitorInterval          = null;
+let healthLastWall                 = 0;
+let healthLastMediaTime            = 0;
+let healthStallStrikes             = 0;
 
-function handleSystemInterruption(pos = null) {
+function resetPlaybackHealthSnapshot() {
+  healthLastWall = performance.now();
+  healthLastMediaTime = activeDeck?.currentTime || 0;
+  healthStallStrikes = 0;
+}
+
+function stopPlaybackHealthMonitor() {
+  if (healthMonitorInterval) {
+    clearInterval(healthMonitorInterval);
+    healthMonitorInterval = null;
+  }
+  healthStallStrikes = 0;
+}
+
+function startPlaybackHealthMonitor() {
+  resetPlaybackHealthSnapshot();
+  if (healthMonitorInterval) return;
+  healthMonitorInterval = setInterval(() => {
+    if (!activeDeck || activeDeck.paused || userPaused || wasInterruptedBySystem || isTransitioning || isBuffering || isRebuildingPipeline || !currentSong) {
+      resetPlaybackHealthSnapshot();
+      return;
+    }
+
+    const now = performance.now();
+    const wallDelta = (now - healthLastWall) / 1000;
+    const cur = activeDeck.currentTime || 0;
+    const mediaDelta = Math.abs(cur - healthLastMediaTime);
+    healthLastWall = now;
+    healthLastMediaTime = cur;
+
+    // Detect silent OS Telephony / Bluetooth HFP audio sink freeze when Android
+    // suppresses PCM output without firing a DOM 'pause' event (prevents 3-4s call beeps)
+    if (wallDelta >= 1.0 && mediaDelta < 0.15 && getBufferedAhead(activeDeck) >= 2.5 && activeDeck.readyState >= 3) {
+      healthStallStrikes++;
+      if (healthStallStrikes >= 2) {
+        handleSystemInterruption(cur, false);
+      }
+    } else {
+      healthStallStrikes = 0;
+    }
+  }, 1200);
+}
+
+function handleSystemInterruption(pos = null, fromNativePause = false) {
   const capturedPos = (pos !== null && pos > 0) ? pos : (activeDeck.currentTime || interruptedPosition || 0);
   wasInterruptedBySystem = true;
   needsSinkResetAfterCall = true;
@@ -1381,14 +1434,22 @@ function handleSystemInterruption(pos = null) {
   clearTimeout(rebindRouteTimer);
   clearStallWatchdog();
   stopCushionBuffering();
+  stopPlaybackHealthMonitor();
   if (endApproachingTicker) {
     clearInterval(endApproachingTicker);
     endApproachingTicker = null;
   }
-  cancelAnyTransition();
+  if (isTransitioning || (standbyDeck && !standbyDeck.paused)) {
+    cancelAnyTransition();
+  }
 
-  try { activeDeck.pause(); } catch {}
-  try { standbyDeck.pause(); } catch {}
+  // CRITICAL: When OS AudioFocus ALREADY paused activeDeck (fromNativePause=true),
+  // do NOT call activeDeck.pause() in JS — calling .pause() clears Chromium's
+  // internal paused_by_audio_focus flag and blocks OS auto-resume after call disconnect!
+  if (!fromNativePause && !activeDeck.paused) {
+    try { activeDeck.pause(); } catch {}
+  }
+  try { if (standbyDeck && !standbyDeck.paused) standbyDeck.pause(); } catch {}
   if (audioCtx && audioCtx.state === "running") {
     try { audioCtx.suspend().catch(() => {}); } catch {}
   }
@@ -1451,18 +1512,21 @@ function rebuildDecksAndPipelineSync(targetSrc = "", resumePos = 0) {
   return activeDeck;
 }
 
-function rebindPlayingAudioRoute(delayMs = 350) {
+function rebindPlayingAudioRoute(delayMs = 500) {
   clearTimeout(rebindRouteTimer);
   rebindRouteTimer = setTimeout(() => {
     rebindRouteTimer = null;
     if (wasInterruptedBySystem || userPaused || !currentSong || activeDeck.paused || isTransitioning) {
       return;
     }
+    const now = Date.now();
+    if (now - lastRebindAt < 3500) return;
 
     const pos = activeDeck.currentTime || interruptedPosition || 0;
     const src = activeDeck.src || resolveAudioSourceSync(currentSong);
     if (!src) return;
 
+    lastRebindAt = now;
     const fresh = rebuildDecksAndPipelineSync(src, pos);
     try {
       const p = fresh.play();
@@ -1504,7 +1568,7 @@ function resumeAfterInterruption() {
 
   const resumePos = interruptedPosition || activeDeck.currentTime || 0;
   const targetSrc = activeDeck.src || resolveAudioSourceSync(currentSong);
-  const shouldRebuild = needsSinkResetAfterCall || routeChangedDuringInterruption || !!audioCtx || !!sourceA || !!sourceB || activeDeck.networkState === HTMLMediaElement.NETWORK_EMPTY || !!activeDeck.error || !activeDeck.src;
+  const shouldRebuild = !!audioCtx || !!sourceA || !!sourceB || routeChangedDuringInterruption || activeDeck.networkState === HTMLMediaElement.NETWORK_EMPTY || !!activeDeck.error || !activeDeck.src;
 
   wasInterruptedBySystem = false;
   needsSinkResetAfterCall = false;
@@ -1515,10 +1579,14 @@ function resumeAfterInterruption() {
 
   let deckToPlay = activeDeck;
   if (shouldRebuild && targetSrc) {
+    lastRebindAt = Date.now();
     deckToPlay = rebuildDecksAndPipelineSync(targetSrc, resumePos);
   } else {
     deckToPlay.volume = masterVolume;
     deckToPlay.playbackRate = playbackRate;
+    if (typeof deckToPlay.setSinkId === "function") {
+      try { deckToPlay.setSinkId("").catch(() => {}); } catch {}
+    }
     if (isDspActive()) {
       unlockAudioContext();
     }
@@ -1563,7 +1631,7 @@ function resumeAfterInterruption() {
             try { activeDeck.currentTime = curTime; } catch {}
           }, { once: true });
         }
-        if (wasPlaying) activeDeck.play().catch(() => {});
+        if (wasPlaying && !wasInterruptedBySystem) activeDeck.play().catch(() => {});
       }
     }).catch(() => {});
   }
@@ -1575,7 +1643,7 @@ function resumeAfterInterruption() {
 function bindDeckEvents(deck) {
   deck.addEventListener("loadstart", () => {
     if (deck._disposed) return;
-    if (deck === activeDeck) {
+    if (deck === activeDeck && !wasInterruptedBySystem) {
       isBuffering = true;
       updateUI();
     }
@@ -1601,7 +1669,15 @@ function bindDeckEvents(deck) {
 
   deck.addEventListener("waiting", () => {
     if (deck._disposed) return;
-    if (deck === activeDeck && !wasInterruptedBySystem && !userPaused) {
+    if (deck === activeDeck && !wasInterruptedBySystem && !userPaused && !deck.paused) {
+      const bufferedAhead = getBufferedAhead(deck);
+      if (bufferedAhead >= 2.5) {
+        // Plenty of audio buffered in RAM: stall is OS Telephony/Bluetooth HFP blocking sink
+        if (Date.now() - lastDeviceChangeAt < 4000) {
+          handleSystemInterruption(deck.currentTime || 0, false);
+        }
+        return;
+      }
       isBuffering = true;
       updateUI();
       startCushionBuffering(deck);
@@ -1611,7 +1687,14 @@ function bindDeckEvents(deck) {
 
   deck.addEventListener("stalled", () => {
     if (deck._disposed) return;
-    if (deck === activeDeck && !wasInterruptedBySystem && !userPaused) {
+    if (deck === activeDeck && !wasInterruptedBySystem && !userPaused && !deck.paused) {
+      const bufferedAhead = getBufferedAhead(deck);
+      if (bufferedAhead >= 2.5) {
+        if (Date.now() - lastDeviceChangeAt < 4000) {
+          handleSystemInterruption(deck.currentTime || 0, false);
+        }
+        return;
+      }
       isBuffering = true;
       updateUI();
       startCushionBuffering(deck);
@@ -1623,12 +1706,8 @@ function bindDeckEvents(deck) {
     if (deck._disposed) return;
     if (deck === activeDeck) {
       clearStallWatchdog();
-      const neededResume = isBuffering && !userPaused && !wasInterruptedBySystem;
       isBuffering = false;
       updateUI();
-      if (neededResume && deck.paused && !isRebuildingPipeline) {
-        deck.play().catch(() => {});
-      }
     }
   });
 
@@ -1636,13 +1715,9 @@ function bindDeckEvents(deck) {
     if (deck._disposed) return;
     if (deck === activeDeck) {
       stopCushionBuffering();
-      const neededResume = isBuffering && !userPaused && !wasInterruptedBySystem;
       isBuffering = false;
       clearStallWatchdog();
       updateUI();
-      if (neededResume && deck.paused && !isRebuildingPipeline) {
-        deck.play().catch(() => {});
-      }
     }
   });
 
@@ -1664,6 +1739,7 @@ function bindDeckEvents(deck) {
       clearStallWatchdog();
       userPaused = false;
       playSessionStart = Date.now();
+      startPlaybackHealthMonitor();
       acquireWakeLock();
       if ("mediaSession" in navigator) navigator.mediaSession.playbackState = "playing";
       updatePositionState(true);
@@ -1672,7 +1748,7 @@ function bindDeckEvents(deck) {
       // If Android OS auto-resumed via AUDIOFOCUS_GAIN after a call/BT route change,
       // rebind the output sink so sound plays cleanly in earbuds/speaker instead of a silent zombie sink.
       if (shouldRebindRoute) {
-        rebindPlayingAudioRoute(350);
+        rebindPlayingAudioRoute(500);
       }
     }
   });
@@ -1680,10 +1756,11 @@ function bindDeckEvents(deck) {
   deck.addEventListener("pause", () => {
     if (deck._disposed) return;
     if (deck === activeDeck) {
+      stopPlaybackHealthMonitor();
       if (!userPaused && currentSong && !deck.ended && !isRebuildingPipeline) {
-        // Paused by external interruption (incoming phone call / audio focus loss)
-        // Lock down all timers, AudioContext, and standby deck immediately so zero beeps occur during the call.
-        handleSystemInterruption(deck.currentTime || 0);
+        // Paused natively by OS AudioFocus (phone call / telephony focus loss):
+        // Record interruption without calling activeDeck.pause() so Chrome auto-resumes on AUDIOFOCUS_GAIN.
+        handleSystemInterruption(deck.currentTime || 0, true);
         return;
       }
 
@@ -1714,11 +1791,9 @@ function bindDeckEvents(deck) {
     if (deck._disposed) return;
     if (deck === activeDeck) {
       isBuffering = false;
+      resetPlaybackHealthSnapshot();
       updatePositionState(true);
       updateUI();
-      if (!userPaused && !wasInterruptedBySystem && deck.paused && isStartingPlayback && !isRebuildingPipeline) {
-        deck.play().catch(() => {});
-      }
     }
   });
 
@@ -1726,9 +1801,6 @@ function bindDeckEvents(deck) {
     if (deck._disposed) return;
     if (deck === activeDeck && deck.buffered.length > 0) {
       clearStallWatchdog();
-      if (isBuffering && !userPaused && !wasInterruptedBySystem && deck.paused && !isRebuildingPipeline) {
-        deck.play().catch(() => {});
-      }
     }
   });
 
@@ -2264,6 +2336,7 @@ export const player = {
     clearTimeout(resumeDebounceTimer);
     clearTimeout(rebindRouteTimer);
     clearStallWatchdog();
+    stopPlaybackHealthMonitor();
     stopCushionBuffering();
     cancelAnyTransition();
     activeDeck.pause();
@@ -2684,6 +2757,8 @@ window.addEventListener("focus", () => {
 // Bluetooth Earbuds Connect / Disconnect / Call Profile Switch listener
 if (navigator.mediaDevices && typeof navigator.mediaDevices.addEventListener === "function") {
   navigator.mediaDevices.addEventListener("devicechange", () => {
+    lastDeviceChangeAt = Date.now();
+
     // NEVER start/resume audio inside devicechange while interrupted by a call:
     // Switching A2DP -> HFP fires devicechange when calls start/renegotiate, which causes call beeps.
     if (wasInterruptedBySystem || userPaused || !currentSong) {
@@ -2694,10 +2769,10 @@ if (navigator.mediaDevices && typeof navigator.mediaDevices.addEventListener ===
       return;
     }
 
-    // If audio is actively playing when Bluetooth/earbuds finish switching profiles (e.g. HFP -> A2DP),
+    // If audio is actively playing with DSP active or right after resume when Bluetooth/earbuds switch profiles,
     // wait briefly for the OS route handshake to settle, verify no call paused playback, then rebind output sink.
-    if (!activeDeck.paused && (audioCtx !== null || Date.now() - lastResumeTimestamp < 15000 || typeof activeDeck.setSinkId === "function")) {
-      rebindPlayingAudioRoute(450);
+    if (!activeDeck.paused && !isRebuildingPipeline && (audioCtx !== null || Date.now() - lastResumeTimestamp < 12000)) {
+      rebindPlayingAudioRoute(600);
     }
   });
 }
