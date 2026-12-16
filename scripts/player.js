@@ -61,12 +61,16 @@ function disposeAudioElement(d) {
 let deckA = createAudioElement("auto");
 let deckB = createAudioElement(isTV ? "none" : "auto");
 
+const corsBypassedUrls = new Set();
+
 // Resilient CORS Audio Loader: Sets crossOrigin="anonymous" for Web Audio Equalizer & Volume Booster,
-// while skipping crossOrigin for local/blob URLs and Smart TVs to prevent browser security mismatches & 206 stalls.
+// while skipping crossOrigin for local/blob URLs, CORS-failed URLs, and Smart TVs to prevent 206 stalls & silence.
 function prepareDeckSource(deck, src) {
   if (!src) return;
   const isLocalOrBlob = src.startsWith("blob:") || src.startsWith("data:") || src.startsWith(location.origin);
-  if (isLocalOrBlob || isTV) {
+  const skipCors = isLocalOrBlob || isTV || corsBypassedUrls.has(src);
+  deck._corsDisabled = skipCors && !isLocalOrBlob;
+  if (skipCors) {
     if (deck.hasAttribute("crossOrigin") || deck.crossOrigin) {
       deck.removeAttribute("crossOrigin");
       deck.crossOrigin = null;
@@ -242,6 +246,7 @@ let sourceA = null;
 let sourceB = null;
 let customEqActive = false;
 let customEqGains = { subBass: 0, bass: 0, mid: 0, presence: 0, treble: 0 };
+let audioCtxSuspendTimer = null;
 
 function isDspActive() {
   if (isTV) return false;
@@ -254,7 +259,16 @@ function isDspActive() {
   return false;
 }
 
+function canAttachMediaElementSource(deck) {
+  if (!deck) return false;
+  const s = deck.src || "";
+  if (!s || s.startsWith("blob:") || s.startsWith("data:") || s.startsWith(location.origin)) return true;
+  return !deck._corsDisabled && deck.crossOrigin === "anonymous";
+}
+
 function teardownWebAudio() {
+  clearTimeout(audioCtxSuspendTimer);
+  audioCtxSuspendTimer = null;
   if (audioCtx) {
     const oldCtx = audioCtx;
     audioCtx = null;
@@ -274,21 +288,23 @@ function teardownWebAudio() {
 }
 
 function connectDecksToAudioContext() {
-  if (isTV || !isDspActive()) return; // Native hardware audio pipeline unless user enables EQ/Boost DSP
-  if (!audioCtx) initAudioContext();
-  if (!audioCtx || !subBassFilter) return;
+  // NEVER attach createMediaElementSource while AudioContext is suspended/interrupted:
+  // wiring <audio> into a non-running AudioContext silences earbuds while currentTime advances.
+  if (isTV || !isDspActive() || !audioCtx || !subBassFilter || audioCtx.state !== "running") return;
 
-  if (!sourceA && deckA) {
+  if (!sourceA && deckA && !deckA._hasMediaSource && canAttachMediaElementSource(deckA)) {
     try {
       sourceA = audioCtx.createMediaElementSource(deckA);
       sourceA.connect(subBassFilter);
+      deckA._hasMediaSource = true;
     } catch {}
   }
 
-  if (!sourceB && deckB) {
+  if (!sourceB && deckB && !deckB._hasMediaSource && canAttachMediaElementSource(deckB)) {
     try {
       sourceB = audioCtx.createMediaElementSource(deckB);
       sourceB.connect(subBassFilter);
+      deckB._hasMediaSource = true;
     } catch {}
   }
 }
@@ -350,8 +366,9 @@ function initAudioContext() {
     peakLimiterNode.connect(analyserNode);
     analyserNode.connect(audioCtx.destination);
 
-    // Connect both physical decks directly to the equalizer filter chain
-    connectDecksToAudioContext();
+    if (audioCtx.state === "running") {
+      connectDecksToAudioContext();
+    }
 
     if (customEqActive) {
       subBassFilter.gain.value  = clamp(customEqGains.subBass, -15, 15);
@@ -368,11 +385,34 @@ function initAudioContext() {
 
     audioCtx.onstatechange = () => {
       if (!audioCtx) return;
+      if (audioCtx.state === "running") {
+        clearTimeout(audioCtxSuspendTimer);
+        audioCtxSuspendTimer = null;
+        connectDecksToAudioContext();
+        // OS returned audio focus to WebAudio after a phone/VoIP call ended
+        if (wasInterruptedBySystem && !userPaused && currentSong && activeDeck.paused && !isResumingFromInterruption) {
+          clearTimeout(resumeDebounceTimer);
+          resumeDebounceTimer = setTimeout(() => {
+            if (wasInterruptedBySystem && !userPaused && currentSong && audioCtx && audioCtx.state === "running") {
+              resumeAfterInterruption();
+            }
+          }, 220);
+        }
+        return;
+      }
+
       // Immediate phone call / telephony focus loss detection:
-      // When incoming or outgoing call begins, mobile OS sets AudioContext state to 'suspended' or 'interrupted'.
+      // Delay 250ms before pausing in JS so Chromium's native AudioFocus pause arrives first
+      // and retains paused_by_audio_focus for automatic OS resume after hangup.
       if ((audioCtx.state === "suspended" || audioCtx.state === "interrupted") && !wasInterruptedBySystem && !userPaused && currentSong) {
         if (!activeDeck.paused || isTransitioning) {
-          handleSystemInterruption(activeDeck.currentTime || 0);
+          clearTimeout(audioCtxSuspendTimer);
+          audioCtxSuspendTimer = setTimeout(() => {
+            audioCtxSuspendTimer = null;
+            if (audioCtx && (audioCtx.state === "suspended" || audioCtx.state === "interrupted") && !wasInterruptedBySystem && !userPaused && currentSong && (!activeDeck.paused || isTransitioning)) {
+              handleSystemInterruption(activeDeck.currentTime || 0, false);
+            }
+          }, 250);
         }
       }
     };
@@ -409,11 +449,54 @@ function applyPresetGains(presetName) {
 
 let bothDecksUnlocked = false;
 
+function primeIdleDeckWithSilentWav(d) {
+  if (!d || d._gestureUnlocked || d.src || !d.paused) return;
+  d._gestureUnlocked = true;
+  const prevVol = d.volume;
+  try {
+    d.volume = 0;
+    d.muted = true;
+    d.src = SILENT_AUDIO_WAV;
+    const p = d.play();
+    if (p !== undefined) {
+      p.then(() => {
+        if (!d.src || d.src === SILENT_AUDIO_WAV || d.src.startsWith("data:audio/wav")) {
+          try { d.pause(); d.removeAttribute("src"); d.load(); } catch {}
+        }
+        d.muted = false;
+        d.volume = prevVol;
+      }).catch(() => {
+        d._gestureUnlocked = false;
+        if (!d.src || d.src === SILENT_AUDIO_WAV || d.src.startsWith("data:audio/wav")) {
+          try { d.removeAttribute("src"); d.load(); } catch {}
+        }
+        d.muted = false;
+        d.volume = prevVol;
+      });
+    } else {
+      d.pause();
+      d.removeAttribute("src");
+      d.load();
+      d.muted = false;
+      d.volume = prevVol;
+    }
+  } catch {
+    d._gestureUnlocked = false;
+    d.muted = false;
+    d.volume = prevVol;
+  }
+}
+
 async function unlockBothDecks() {
-  if (isTV || wasInterruptedBySystem || !isDspActive()) return;
-  await unlockAudioContext();
-  if (bothDecksUnlocked) return;
-  bothDecksUnlocked = true;
+  if (isTV || wasInterruptedBySystem) return;
+  if (!bothDecksUnlocked) {
+    bothDecksUnlocked = true;
+    primeIdleDeckWithSilentWav(deckA);
+    primeIdleDeckWithSilentWav(deckB);
+  }
+  if (isDspActive()) {
+    await unlockAudioContext();
+  }
 }
 
 async function unlockAudioContext(forceConnect = false) {
@@ -421,13 +504,19 @@ async function unlockAudioContext(forceConnect = false) {
   if (!forceConnect && !isDspActive()) return null;
   if (!audioCtx) initAudioContext();
   if (audioCtx) {
-    if (isDspActive() || forceConnect) {
-      connectDecksToAudioContext();
-    }
     if (audioCtx.state === "suspended" || audioCtx.state === "interrupted") {
       try {
-        await audioCtx.resume();
+        await Promise.race([
+          audioCtx.resume(),
+          new Promise((resolve) => setTimeout(resolve, 400))
+        ]);
       } catch {}
+    }
+    if (audioCtx && audioCtx.state === "running" && (isDspActive() || forceConnect)) {
+      connectDecksToAudioContext();
+    } else if (audioCtx && audioCtx.state !== "running" && !deckA?._hasMediaSource && !deckB?._hasMediaSource) {
+      // Autoplay/background blocked WebAudio: tear down suspended context cleanly so native audio isn't silenced
+      teardownWebAudio();
     }
   }
   return audioCtx;
@@ -1077,6 +1166,11 @@ function cancelAnyTransition() {
     standbyDeck.load();
   } catch {}
   standbyDeck.volume = masterVolume;
+  standbyDeck.muted = false;
+  if (activeDeck) {
+    activeDeck.volume = masterVolume;
+    activeDeck.muted = false;
+  }
 }
 
 function finalizeTransition(outgoingDeck, incomingDeck, targetSong, targetIndex, nextPlaylist = null, nextGenre = null, isUserQueue = false) {
@@ -1361,12 +1455,16 @@ async function triggerDeckTransition(fadeSec = 0, forcedNextSong = null, forcedN
 let wasInterruptedBySystem         = false;
 let needsSinkResetAfterCall        = false;
 let routeChangedDuringInterruption   = false;
+let pendingPostCallRebind          = false;
+let pendingRoutePauseTimer         = null;
+let attemptedPostCallWakeResume    = false;
 let interruptedTrack               = null;
 let interruptedPosition            = 0;
 let interruptedTimestamp           = 0;
 let lastResumeTimestamp            = 0;
 let lastDeviceChangeAt             = 0;
-let lastRebindAt                   = 0;
+let lastDeviceChangeRebindAt       = 0;
+let rebindGeneration               = 0;
 let resumeDebounceTimer            = null;
 let rebindRouteTimer               = null;
 let isResumingFromInterruption     = false;
@@ -1421,8 +1519,11 @@ function startPlaybackHealthMonitor() {
 
 function handleSystemInterruption(pos = null, fromNativePause = false) {
   const capturedPos = (pos !== null && pos > 0) ? pos : (activeDeck.currentTime || interruptedPosition || 0);
+  rebindGeneration++;
   wasInterruptedBySystem = true;
   needsSinkResetAfterCall = true;
+  pendingPostCallRebind = false;
+  attemptedPostCallWakeResume = false;
   interruptedTrack = currentSong;
   interruptedPosition = capturedPos;
   interruptedTimestamp = Date.now();
@@ -1432,6 +1533,11 @@ function handleSystemInterruption(pos = null, fromNativePause = false) {
 
   clearTimeout(resumeDebounceTimer);
   clearTimeout(rebindRouteTimer);
+  rebindRouteTimer = null;
+  clearTimeout(pendingRoutePauseTimer);
+  pendingRoutePauseTimer = null;
+  clearTimeout(audioCtxSuspendTimer);
+  audioCtxSuspendTimer = null;
   clearStallWatchdog();
   stopCushionBuffering();
   stopPlaybackHealthMonitor();
@@ -1459,10 +1565,52 @@ function handleSystemInterruption(pos = null, fromNativePause = false) {
   updateUI();
 }
 
+function waitForDeckReady(deck, timeoutMs = 1500) {
+  if (!deck) return Promise.resolve();
+  if (deck.readyState >= 2) return Promise.resolve();
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(tid);
+      deck.removeEventListener("loadeddata", finish);
+      deck.removeEventListener("canplay", finish);
+      deck.removeEventListener("error", finish);
+      resolve();
+    };
+    const tid = setTimeout(finish, timeoutMs);
+    deck.addEventListener("loadeddata", finish, { once: true });
+    deck.addEventListener("canplay", finish, { once: true });
+    deck.addEventListener("error", finish, { once: true });
+  });
+}
+
+function resetSpareDeckElement(d) {
+  if (!d) return createAudioElement("auto");
+  if (d._hasMediaSource && !audioCtx) {
+    disposeAudioElement(d);
+    const replacement = createAudioElement(d === deckB && isTV ? "none" : "auto");
+    replacement._gestureUnlocked = true;
+    replacement.volume = masterVolume;
+    bindDeckEvents(replacement);
+    return replacement;
+  }
+  try {
+    d.pause();
+    d.currentTime = 0;
+    d.removeAttribute("src");
+    d.load();
+  } catch {}
+  d.muted = false;
+  d.volume = masterVolume;
+  d._corsDisabled = false;
+  return d;
+}
+
 function rebuildDecksAndPipelineSync(targetSrc = "", resumePos = 0) {
   isRebuildingPipeline = true;
 
-  // Destroy any wedged pre-call AudioContext sink (AAudio/OpenSL bound to stale HFP/A2DP session)
   teardownWebAudio();
 
   const wasActiveA = (activeDeck === deckA);
@@ -1471,6 +1619,8 @@ function rebuildDecksAndPipelineSync(targetSrc = "", resumePos = 0) {
 
   deckA = createAudioElement("auto");
   deckB = createAudioElement(isTV ? "none" : "auto");
+  deckA._gestureUnlocked = true;
+  deckB._gestureUnlocked = true;
   deckA.volume = masterVolume;
   deckB.volume = masterVolume;
   bindDeckEvents(deckA);
@@ -1485,21 +1635,15 @@ function rebuildDecksAndPipelineSync(targetSrc = "", resumePos = 0) {
   standbyIndex = -1;
   standbyIsUserQueue = false;
 
-  if (typeof activeDeck.setSinkId === "function") {
+  if (typeof activeDeck.setSinkId === "function" && activeDeck.sinkId) {
     try { activeDeck.setSinkId("").catch(() => {}); } catch {}
-  }
-
-  if (isDspActive() && !isTV) {
-    initAudioContext();
-    if (audioCtx && (audioCtx.state === "suspended" || audioCtx.state === "interrupted")) {
-      try { audioCtx.resume().catch(() => {}); } catch {}
-    }
   }
 
   if (targetSrc) {
     prepareDeckSource(activeDeck, targetSrc);
     activeDeck.playbackRate = playbackRate;
     activeDeck.volume = masterVolume;
+    activeDeck.muted = false;
     if (resumePos > 0.5) {
       activeDeck.addEventListener("loadedmetadata", () => {
         try { activeDeck.currentTime = resumePos; } catch {}
@@ -1512,32 +1656,184 @@ function rebuildDecksAndPipelineSync(targetSrc = "", resumePos = 0) {
   return activeDeck;
 }
 
-function rebindPlayingAudioRoute(delayMs = 500) {
+async function rebindDeckWithoutDroppingSession(targetSrc, resumePos) {
+  if (!targetSrc || !currentSong || wasInterruptedBySystem || userPaused || isTransitioning) return false;
+  const gen = ++rebindGeneration;
+  const oldDeck = activeDeck;
+  const hadDsp = !!audioCtx || !!sourceA || !!sourceB || !!oldDeck?._hasMediaSource || isDspActive();
+
+  standbySong = null;
+  standbyIndex = -1;
+  standbyIsUserQueue = false;
+
+  // Use a fresh un-wired element when WebAudio ever touched existing decks, otherwise reuse pre-unlocked standbyDeck
+  const reusingStandby = !hadDsp && standbyDeck && !standbyDeck._disposed && !standbyDeck._hasMediaSource;
+  const incoming = reusingStandby ? standbyDeck : createAudioElement("auto");
+  if (!reusingStandby) {
+    incoming._gestureUnlocked = true;
+    bindDeckEvents(incoming);
+  }
+
+  try { incoming.pause(); } catch {}
+  incoming.playbackRate = playbackRate;
+  incoming.volume = masterVolume;
+  incoming.muted = false;
+  if (typeof incoming.setSinkId === "function" && incoming.sinkId) {
+    try { incoming.setSinkId("").catch(() => {}); } catch {}
+  }
+
+  prepareDeckSource(incoming, targetSrc);
+  if (resumePos > 0.3) {
+    incoming.addEventListener("loadedmetadata", () => {
+      try { incoming.currentTime = resumePos; } catch {}
+    }, { once: true });
+  }
+  try { incoming.load(); } catch {}
+
+  await waitForDeckReady(incoming, 1500);
+
+  if (gen !== rebindGeneration || wasInterruptedBySystem || userPaused || !currentSong || isTransitioning || activeDeck !== oldDeck) {
+    if (reusingStandby) {
+      const cleaned = resetSpareDeckElement(incoming);
+      if (standbyDeck === deckA) deckA = cleaned; else deckB = cleaned;
+      standbyDeck = cleaned;
+    } else {
+      disposeAudioElement(incoming);
+    }
+    return false;
+  }
+
+  const latestPos = (!oldDeck.paused && Number.isFinite(oldDeck.currentTime) && oldDeck.currentTime > 0.2)
+    ? oldDeck.currentTime
+    : resumePos;
+  if (latestPos > 0.3 && Number.isFinite(incoming.duration) && latestPos < incoming.duration - 0.5 && Math.abs((incoming.currentTime || 0) - latestPos) > 0.5) {
+    try { incoming.currentTime = latestPos; } catch {}
+  }
+
+  // Keep oldDeck active until incoming begins playing cleanly so Android never tears down MediaSession mid-handoff
+  const prevOldMuted = oldDeck.muted;
+  oldDeck.muted = true;
+
+  try {
+    await incoming.play();
+  } catch (err) {
+    oldDeck.muted = prevOldMuted;
+    oldDeck.volume = masterVolume;
+    if (reusingStandby) {
+      const cleaned = resetSpareDeckElement(incoming);
+      if (standbyDeck === deckA) deckA = cleaned; else deckB = cleaned;
+      standbyDeck = cleaned;
+    } else {
+      disposeAudioElement(incoming);
+    }
+
+    // Fallback: if background blocked a second element, reopen sink in-place on user-activated oldDeck
+    if (!oldDeck._hasMediaSource && !wasInterruptedBySystem && !userPaused) {
+      try {
+        isRebuildingPipeline = true;
+        prepareDeckSource(oldDeck, targetSrc);
+        oldDeck.load();
+        if (latestPos > 0.3) {
+          oldDeck.addEventListener("loadedmetadata", () => { try { oldDeck.currentTime = latestPos; } catch {} }, { once: true });
+          try { oldDeck.currentTime = latestPos; } catch {}
+        }
+        isRebuildingPipeline = false;
+        await oldDeck.play();
+        needsSinkResetAfterCall = false;
+        routeChangedDuringInterruption = false;
+        pendingPostCallRebind = false;
+        resetPlaybackHealthSnapshot();
+        return true;
+      } catch {
+        isRebuildingPipeline = false;
+      }
+    }
+    return false;
+  }
+
+  // Swap decks atomically inside isRebuildingPipeline guard so oldDeck.pause() does not fire false interruption
+  isRebuildingPipeline = true;
+  if (reusingStandby) {
+    const cleanedOld = resetSpareDeckElement(oldDeck);
+    activeDeck = incoming;
+    standbyDeck = cleanedOld;
+    if (activeDeck === deckA) deckB = cleanedOld; else deckA = cleanedOld;
+  } else {
+    const oldWasA = (oldDeck === deckA);
+    disposeAudioElement(oldDeck);
+    if (oldWasA) {
+      deckA = incoming;
+      if (deckB && deckB._hasMediaSource) {
+        disposeAudioElement(deckB);
+        deckB = createAudioElement(isTV ? "none" : "auto");
+        deckB._gestureUnlocked = true;
+        deckB.volume = masterVolume;
+        bindDeckEvents(deckB);
+      }
+      standbyDeck = deckB;
+    } else {
+      deckB = incoming;
+      if (deckA && deckA._hasMediaSource) {
+        disposeAudioElement(deckA);
+        deckA = createAudioElement("auto");
+        deckA._gestureUnlocked = true;
+        deckA.volume = masterVolume;
+        bindDeckEvents(deckA);
+      }
+      standbyDeck = deckA;
+    }
+    activeDeck = incoming;
+  }
+
+  audio = activeDeck;
+  window._musicsaura_audio = activeDeck;
+  needsSinkResetAfterCall = false;
+  routeChangedDuringInterruption = false;
+  pendingPostCallRebind = false;
+  isRebuildingPipeline = false;
+
+  if (hadDsp) {
+    teardownWebAudio();
+    if (isDspActive() && !isTV && !wasInterruptedBySystem && !userPaused) {
+      unlockAudioContext(false).catch(() => {});
+    }
+  }
+
+  if (latestPos > 0.5 && Math.abs((activeDeck.currentTime || 0) - latestPos) > 2.0) {
+    try { activeDeck.currentTime = latestPos; } catch {}
+  }
+
+  resetPlaybackHealthSnapshot();
+  if (currentSong) updateMediaSession(currentSong);
+  updateUI();
+  setTimeout(() => {
+    if (!wasInterruptedBySystem && !userPaused && currentSong) armStandbyDeck();
+  }, 900);
+  return true;
+}
+
+function rebindPlayingAudioRoute(delayMs = 800, reason = "post-call") {
   clearTimeout(rebindRouteTimer);
   rebindRouteTimer = setTimeout(() => {
     rebindRouteTimer = null;
     if (wasInterruptedBySystem || userPaused || !currentSong || activeDeck.paused || isTransitioning) {
       return;
     }
+    if (typeof navigator !== "undefined" && navigator.audioSession && navigator.audioSession.state === "interrupted") {
+      return;
+    }
     const now = Date.now();
-    if (now - lastRebindAt < 3500) return;
+    if (reason === "devicechange") {
+      if (now - lastDeviceChangeRebindAt < 1000) return;
+      lastDeviceChangeRebindAt = now;
+    }
 
     const pos = activeDeck.currentTime || interruptedPosition || 0;
-    const src = activeDeck.src || resolveAudioSourceSync(currentSong);
+    const syncSrc = resolveAudioSourceSync(currentSong);
+    const src = (syncSrc && syncSrc.startsWith("blob:")) ? syncSrc : (activeDeck.src || syncSrc);
     if (!src) return;
 
-    lastRebindAt = now;
-    const fresh = rebuildDecksAndPipelineSync(src, pos);
-    try {
-      const p = fresh.play();
-      if (p !== undefined) {
-        p.then(() => {
-          if (pos > 0.5 && Math.abs((fresh.currentTime || 0) - pos) > 2.5) {
-            try { fresh.currentTime = pos; } catch {}
-          }
-        }).catch(() => {});
-      }
-    } catch {}
+    rebindDeckWithoutDroppingSession(src, pos).catch(() => {});
   }, delayMs);
 }
 
@@ -1565,41 +1861,64 @@ function resumeAfterInterruption() {
   if (userPaused || !currentSong || isResumingFromInterruption) return;
   if (!wasInterruptedBySystem && !needsSinkResetAfterCall && !routeChangedDuringInterruption) return;
   isResumingFromInterruption = true;
+  rebindGeneration++;
 
   const resumePos = interruptedPosition || activeDeck.currentTime || 0;
-  const targetSrc = activeDeck.src || resolveAudioSourceSync(currentSong);
-  const shouldRebuild = !!audioCtx || !!sourceA || !!sourceB || routeChangedDuringInterruption || activeDeck.networkState === HTMLMediaElement.NETWORK_EMPTY || !!activeDeck.error || !activeDeck.src;
+  const syncSrc = resolveAudioSourceSync(currentSong);
+  const targetSrc = (syncSrc && syncSrc.startsWith("blob:")) ? syncSrc : (activeDeck.src || syncSrc);
+  const hasWiredWebAudio = !!audioCtx || !!sourceA || !!sourceB || !!activeDeck._hasMediaSource || !!standbyDeck._hasMediaSource;
+  const needRouteReset = routeChangedDuringInterruption || needsSinkResetAfterCall || activeDeck.networkState === HTMLMediaElement.NETWORK_EMPTY || !!activeDeck.error || !activeDeck.src;
 
   wasInterruptedBySystem = false;
   needsSinkResetAfterCall = false;
   routeChangedDuringInterruption = false;
+  pendingPostCallRebind = false;
+  attemptedPostCallWakeResume = false;
   lastResumeTimestamp = Date.now();
   clearTimeout(resumeDebounceTimer);
   clearTimeout(rebindRouteTimer);
+  rebindRouteTimer = null;
 
   let deckToPlay = activeDeck;
-  if (shouldRebuild && targetSrc) {
-    lastRebindAt = Date.now();
+  if (hasWiredWebAudio && targetSrc) {
+    // WebAudio was attached: cleanly replace wired decks synchronously, start native play inside user gesture,
+    // and only re-enable WebAudio if AudioContext reaches 'running' state cleanly
     deckToPlay = rebuildDecksAndPipelineSync(targetSrc, resumePos);
   } else {
-    deckToPlay.volume = masterVolume;
     deckToPlay.playbackRate = playbackRate;
-    if (typeof deckToPlay.setSinkId === "function") {
+    deckToPlay.volume = masterVolume;
+    deckToPlay.muted = false;
+    if (typeof deckToPlay.setSinkId === "function" && deckToPlay.sinkId) {
       try { deckToPlay.setSinkId("").catch(() => {}); } catch {}
     }
-    if (isDspActive()) {
-      unlockAudioContext();
+    if (needRouteReset && targetSrc) {
+      prepareDeckSource(deckToPlay, targetSrc);
+      try { deckToPlay.load(); } catch {}
+      if (resumePos > 0.5) {
+        deckToPlay.addEventListener("loadedmetadata", () => {
+          try { deckToPlay.currentTime = resumePos; } catch {}
+        }, { once: true });
+        try { deckToPlay.currentTime = resumePos; } catch {}
+      }
     }
   }
 
   try {
+    if (typeof navigator !== "undefined" && "audioSession" in navigator) {
+      try { navigator.audioSession.type = "playback"; } catch {}
+    }
     const playPromise = deckToPlay.play();
     if (playPromise !== undefined) {
       playPromise.then(() => {
         interruptedTrack = null;
+        interruptedPosition = 0;
         if (resumePos > 0.5 && Math.abs((deckToPlay.currentTime || 0) - resumePos) > 2.5) {
           try { deckToPlay.currentTime = resumePos; } catch {}
         }
+        if (isDspActive() && !isTV && !wasInterruptedBySystem) {
+          unlockAudioContext(false).catch(() => {});
+        }
+        resetPlaybackHealthSnapshot();
         updateMediaSession(currentSong);
         updateUI();
       }).catch(() => {
@@ -1672,9 +1991,17 @@ function bindDeckEvents(deck) {
     if (deck === activeDeck && !wasInterruptedBySystem && !userPaused && !deck.paused) {
       const bufferedAhead = getBufferedAhead(deck);
       if (bufferedAhead >= 2.5) {
-        // Plenty of audio buffered in RAM: stall is OS Telephony/Bluetooth HFP blocking sink
-        if (Date.now() - lastDeviceChangeAt < 4000) {
-          handleSystemInterruption(deck.currentTime || 0, false);
+        // Plenty of audio buffered in RAM: stall is OS Telephony/Bluetooth HFP blocking sink.
+        // Wait 450ms so Chrome's native AudioFocus pause arrives first (preserving OS auto-resume).
+        if (Date.now() - lastDeviceChangeAt < 4000 && !pendingRoutePauseTimer) {
+          const startPos = deck.currentTime || 0;
+          pendingRoutePauseTimer = setTimeout(() => {
+            pendingRoutePauseTimer = null;
+            if (deck === activeDeck && !wasInterruptedBySystem && !userPaused && !deck.paused &&
+                Math.abs((deck.currentTime || 0) - startPos) < 0.05 && getBufferedAhead(deck) >= 2.5) {
+              handleSystemInterruption(deck.currentTime || 0, false);
+            }
+          }, 450);
         }
         return;
       }
@@ -1690,8 +2017,15 @@ function bindDeckEvents(deck) {
     if (deck === activeDeck && !wasInterruptedBySystem && !userPaused && !deck.paused) {
       const bufferedAhead = getBufferedAhead(deck);
       if (bufferedAhead >= 2.5) {
-        if (Date.now() - lastDeviceChangeAt < 4000) {
-          handleSystemInterruption(deck.currentTime || 0, false);
+        if (Date.now() - lastDeviceChangeAt < 4000 && !pendingRoutePauseTimer) {
+          const startPos = deck.currentTime || 0;
+          pendingRoutePauseTimer = setTimeout(() => {
+            pendingRoutePauseTimer = null;
+            if (deck === activeDeck && !wasInterruptedBySystem && !userPaused && !deck.paused &&
+                Math.abs((deck.currentTime || 0) - startPos) < 0.05 && getBufferedAhead(deck) >= 2.5) {
+              handleSystemInterruption(deck.currentTime || 0, false);
+            }
+          }, 450);
         }
         return;
       }
@@ -1724,13 +2058,22 @@ function bindDeckEvents(deck) {
   deck.addEventListener("playing", () => {
     if (deck._disposed) return;
     if (deck === activeDeck) {
+      clearTimeout(pendingRoutePauseTimer);
+      pendingRoutePauseTimer = null;
+      clearTimeout(audioCtxSuspendTimer);
+      audioCtxSuspendTimer = null;
+
+      deck.muted = false;
+      if (!isTransitioning) {
+        deck.volume = masterVolume;
+      }
+
       const resumedFromOSFocus = !isRebuildingPipeline && (wasInterruptedBySystem || needsSinkResetAfterCall || routeChangedDuringInterruption);
-      const shouldRebindRoute = resumedFromOSFocus && (routeChangedDuringInterruption || !!audioCtx || !!sourceA || !!sourceB);
+      const shouldRebindRoute = resumedFromOSFocus && (needsSinkResetAfterCall || routeChangedDuringInterruption || !!audioCtx || !!sourceA || !!sourceB || !!deck._hasMediaSource);
 
       wasInterruptedBySystem = false;
-      needsSinkResetAfterCall = false;
-      routeChangedDuringInterruption = false;
       interruptedTrack = null;
+      attemptedPostCallWakeResume = false;
       lastResumeTimestamp = Date.now();
       clearTimeout(resumeDebounceTimer);
       advancingTrack = false;
@@ -1745,10 +2088,23 @@ function bindDeckEvents(deck) {
       updatePositionState(true);
       updateUI();
 
+      // Wake any suspended AudioContext immediately so audio isn't silent prior to route settle
+      if (audioCtx && (audioCtx.state === "suspended" || audioCtx.state === "interrupted")) {
+        try { audioCtx.resume().catch(() => {}); } catch {}
+      }
+
       // If Android OS auto-resumed via AUDIOFOCUS_GAIN after a call/BT route change,
-      // rebind the output sink so sound plays cleanly in earbuds/speaker instead of a silent zombie sink.
+      // wait 950ms for Bluetooth HFP -> A2DP handshake then rebind sink without dropping session.
       if (shouldRebindRoute) {
-        rebindPlayingAudioRoute(500);
+        pendingPostCallRebind = true;
+        rebindPlayingAudioRoute(950, "post-call");
+      } else {
+        needsSinkResetAfterCall = false;
+        routeChangedDuringInterruption = false;
+        pendingPostCallRebind = false;
+        if (!isRebuildingPipeline && isDspActive() && !isTV) {
+          unlockAudioContext(false).catch(() => {});
+        }
       }
     }
   });
@@ -1960,10 +2316,19 @@ function bindDeckEvents(deck) {
 
     // Opportunistic CORS Fallback
     if (deck.hasAttribute("crossOrigin") || deck.crossOrigin) {
+      deck._corsDisabled = true;
       deck.removeAttribute("crossOrigin");
       deck.crossOrigin = null;
       const retrySrc = deck.src;
       if (retrySrc) {
+        corsBypassedUrls.add(retrySrc);
+        if (deck._hasMediaSource && deck === activeDeck && !userPaused && !wasInterruptedBySystem) {
+          // Element already wired into WebAudio would output silence without CORS; swap to clean native element
+          const cur = deck.currentTime || 0;
+          const fresh = rebuildDecksAndPipelineSync(retrySrc, cur);
+          fresh.play().catch(() => {});
+          return;
+        }
         deck.load();
         if (deck === activeDeck && !userPaused && !wasInterruptedBySystem) {
           deck.play().catch(() => {});
@@ -2175,7 +2540,10 @@ export const player = {
     wasInterruptedBySystem = false;
     needsSinkResetAfterCall = false;
     routeChangedDuringInterruption = false;
+    pendingPostCallRebind = false;
+    attemptedPostCallWakeResume = false;
     interruptedTrack = null;
+    interruptedPosition = 0;
     clearTimeout(resumeDebounceTimer);
     clearTimeout(rebindRouteTimer);
     clearStallWatchdog();
@@ -2333,14 +2701,27 @@ export const player = {
     userPaused = true;
     wasInterruptedBySystem = false;
     interruptedTrack = null;
+    interruptedPosition = 0;
+    if (pendingPostCallRebind || rebindRouteTimer) {
+      needsSinkResetAfterCall = true;
+    }
+    pendingPostCallRebind = false;
+    attemptedPostCallWakeResume = false;
+    rebindGeneration++;
     clearTimeout(resumeDebounceTimer);
     clearTimeout(rebindRouteTimer);
+    rebindRouteTimer = null;
+    clearTimeout(pendingRoutePauseTimer);
+    pendingRoutePauseTimer = null;
+    clearTimeout(audioCtxSuspendTimer);
+    audioCtxSuspendTimer = null;
     clearStallWatchdog();
     stopPlaybackHealthMonitor();
     stopCushionBuffering();
     cancelAnyTransition();
     activeDeck.pause();
-    try { standbyDeck.pause(); } catch {}
+    activeDeck.muted = false;
+    try { standbyDeck.pause(); standbyDeck.muted = false; } catch {}
     activeDeck.volume = masterVolume;
     if (audioCtx && audioCtx.state === "running") {
       try { audioCtx.suspend().catch(() => {}); } catch {}
@@ -2726,6 +3107,19 @@ if (volumeBtn) {
   volumeBtn.addEventListener("click", () => player.toggleMute());
 }
 
+function scheduleOneShotWakeResume(delayMs = 350) {
+  if (!wasInterruptedBySystem || userPaused || !currentSong || attemptedPostCallWakeResume) return;
+  if (Date.now() - interruptedTimestamp < 1800) return;
+  attemptedPostCallWakeResume = true;
+  clearTimeout(resumeDebounceTimer);
+  resumeDebounceTimer = setTimeout(() => {
+    resumeDebounceTimer = null;
+    if (wasInterruptedBySystem && !userPaused && currentSong && !document.hidden && activeDeck.paused) {
+      resumeAfterInterruption();
+    }
+  }, delayMs);
+}
+
 document.addEventListener("visibilitychange", () => {
   isAppHidden = document.hidden;
   if (document.hidden) {
@@ -2738,9 +3132,15 @@ document.addEventListener("visibilitychange", () => {
       updatePositionState(true);
     }
   } else {
-    // When returning to foreground, update UI state cleanly
-    if (!activeDeck.paused) {
+    // When returning to foreground / unlocking screen after a VoIP or long call,
+    // allow one clean resume attempt if OS focus wasn't auto-delivered natively
+    if (wasInterruptedBySystem && !userPaused && currentSong) {
+      scheduleOneShotWakeResume(350);
+    } else if (!activeDeck.paused) {
       acquireWakeLock();
+      if (isDspActive() && !isTV && (!audioCtx || audioCtx.state !== "running")) {
+        unlockAudioContext(false).catch(() => {});
+      }
       updateMediaSession(currentSong);
       updateUI();
       updateProgress();
@@ -2749,10 +3149,30 @@ document.addEventListener("visibilitychange", () => {
 });
 
 window.addEventListener("focus", () => {
-  if (!activeDeck.paused) {
+  if (wasInterruptedBySystem && !userPaused && currentSong && !document.hidden) {
+    scheduleOneShotWakeResume(350);
+  } else if (!activeDeck.paused) {
+    if (isDspActive() && !isTV && (!audioCtx || audioCtx.state !== "running")) {
+      unlockAudioContext(false).catch(() => {});
+    }
     updateUI();
   }
 });
+
+// OS AudioSession state listener (Chromium / WebKit post-call interruption end notification)
+if (typeof navigator !== "undefined" && navigator.audioSession && typeof navigator.audioSession.addEventListener === "function") {
+  navigator.audioSession.addEventListener("statechange", () => {
+    const st = navigator.audioSession.state;
+    if (st && st !== "interrupted" && wasInterruptedBySystem && !userPaused && currentSong && activeDeck.paused) {
+      clearTimeout(resumeDebounceTimer);
+      resumeDebounceTimer = setTimeout(() => {
+        if (wasInterruptedBySystem && !userPaused && currentSong) {
+          resumeAfterInterruption();
+        }
+      }, 300);
+    }
+  });
+}
 
 // Bluetooth Earbuds Connect / Disconnect / Call Profile Switch listener
 if (navigator.mediaDevices && typeof navigator.mediaDevices.addEventListener === "function") {
@@ -2769,10 +3189,10 @@ if (navigator.mediaDevices && typeof navigator.mediaDevices.addEventListener ===
       return;
     }
 
-    // If audio is actively playing with DSP active or right after resume when Bluetooth/earbuds switch profiles,
-    // wait briefly for the OS route handshake to settle, verify no call paused playback, then rebind output sink.
-    if (!activeDeck.paused && !isRebuildingPipeline && (audioCtx !== null || Date.now() - lastResumeTimestamp < 12000)) {
-      rebindPlayingAudioRoute(600);
+    // Whenever active playback experiences a Bluetooth/headset route switch (e.g. delayed HFP -> A2DP),
+    // wait 750ms for the profile handshake burst to settle, then rebind output sink cleanly.
+    if (!activeDeck.paused && !isRebuildingPipeline) {
+      rebindPlayingAudioRoute(750, "devicechange");
     }
   });
 }
