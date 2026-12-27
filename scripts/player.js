@@ -610,7 +610,8 @@ function updateMediaSession(song) {
     });
   } catch {}
 
-  navigator.mediaSession.playbackState = (!activeDeck.paused && !userPaused && !wasInterruptedBySystem) ? "playing" : "paused";
+  const treatAsPlaying = !userPaused && !wasInterruptedBySystem && (!activeDeck.paused || isTransitioning || isStartingPlayback || advancingTrack);
+  navigator.mediaSession.playbackState = treatAsPlaying ? "playing" : "paused";
   updatePositionState(true);
 }
 
@@ -1130,7 +1131,7 @@ async function armStandbyDeck() {
     prepareDeckSource(standbyDeck, resolvedUrl);
     standbyDeck.playbackRate = playbackRate;
     standbyDeck.volume = 0;
-    standbyDeck.preload = "metadata";
+    standbyDeck.preload = isTV ? "none" : "auto";
     standbyDeck.load();
   }
   try { standbyDeck.currentTime = 0; } catch {}
@@ -1188,29 +1189,53 @@ function finalizeTransition(outgoingDeck, incomingDeck, targetSong, targetIndex,
     try { r(); } catch {}
   }
 
-  // 1. Cleanly stop and disarm outgoing deck so it holds no old track offset or memory
-  try {
-    outgoingDeck.pause();
-    outgoingDeck.currentTime = 0;
-    outgoingDeck.removeAttribute("src");
-    outgoingDeck.load();
-  } catch {}
-  outgoingDeck.volume = masterVolume;
-
-  // 2. Guarantee incoming deck plays at full masterVolume unless paused/interrupted
+  // 1. Start incoming deck FIRST at full masterVolume while outgoingDeck still holds
+  // Android's active MediaSession/AudioFocus so the tab never drops to 0 active players.
+  incomingDeck.muted = false;
   incomingDeck.volume = masterVolume;
+  let incomingPlayPromise = null;
   if (!wasInterruptedBySystem && !userPaused) {
     try {
-      const p = incomingDeck.play();
-      if (p !== undefined) p.catch(() => {});
+      incomingPlayPromise = incomingDeck.play();
+      if (incomingPlayPromise !== undefined) {
+        incomingPlayPromise.catch(() => {});
+      }
     } catch {}
   }
 
-  // 3. Swap deck pointers
+  // 2. Swap deck pointers BEFORE pausing outgoingDeck so outgoingDeck's queued 'pause'
+  // event never triggers handleSystemInterruption on the active deck.
   activeDeck = incomingDeck;
   standbyDeck = outgoingDeck;
   audio = activeDeck;
   window._musicsaura_audio = activeDeck;
+
+  // 3. Mute outgoingDeck immediately, then pause/clear it cleanly once incoming starts
+  // (or immediately if already ended/paused/interrupted)
+  const cleanupOutgoing = () => {
+    if (outgoingDeck === activeDeck) return;
+    try {
+      outgoingDeck.pause();
+      outgoingDeck.currentTime = 0;
+      outgoingDeck.removeAttribute("src");
+      outgoingDeck.load();
+    } catch {}
+    outgoingDeck.muted = false;
+    outgoingDeck.volume = masterVolume;
+  };
+  outgoingDeck.muted = true;
+  if (incomingPlayPromise && !outgoingDeck.ended && !outgoingDeck.paused && !wasInterruptedBySystem && !userPaused) {
+    let cleaned = false;
+    const runCleanupOnce = () => {
+      if (cleaned) return;
+      cleaned = true;
+      cleanupOutgoing();
+    };
+    incomingPlayPromise.then(runCleanupOnce).catch(runCleanupOnce);
+    setTimeout(runCleanupOnce, 450);
+  } else {
+    cleanupOutgoing();
+  }
 
   if (nextPlaylist && Array.isArray(nextPlaylist) && nextPlaylist.length > 0) {
     playlist = [...nextPlaylist];
@@ -1335,7 +1360,9 @@ async function triggerDeckTransition(fadeSec = 0, forcedNextSong = null, forcedN
   }
 
   const durationSec = Math.max(0, fadeSec);
-  const isCrossfade = durationSec >= 0.8 && !outgoingDeck.paused;
+  // Skip throttled setInterval crossfade animation when screen is off / tab hidden (Android Doze):
+  // perform an immediate unbroken gapless handoff so background audio never stalls mid-transition.
+  const isCrossfade = !document.hidden && !isAppHidden && durationSec >= 0.8 && !outgoingDeck.paused;
 
   // Initial volume setup:
   // If crossfading: incoming begins at 0 volume and smoothly blends in
@@ -2300,10 +2327,8 @@ function bindDeckEvents(deck) {
     }
 
     // GAPLESS BACKUP: If standby deck is armed and ready, transition INSTANTLY with 0ms silence
-    if (crossfadeSeconds !== -1 && standbySong && standbyDeck.src && standbyDeck.readyState >= 2) {
+    if (standbySong && standbyDeck.src && standbyDeck.readyState >= 2) {
       finalizeTransition(activeDeck, standbyDeck, standbySong, standbyIndex, transitioningTargetPlaylist, transitioningTargetGenre, standbyIsUserQueue);
-      standbyDeck.volume = masterVolume;
-      standbyDeck.play().catch(() => {});
       return;
     }
 
@@ -2640,6 +2665,15 @@ export const player = {
     } catch {
       isStartingPlayback = false;
       updateUI();
+    }
+
+    // Proactively arm standby deck shortly after track start when screen may later turn off
+    if (!isTV && crossfadeSeconds !== -1) {
+      setTimeout(() => {
+        if (!wasInterruptedBySystem && !userPaused && currentSong && !isTransitioning) {
+          armStandbyDeck();
+        }
+      }, 1500);
     }
 
     updateMediaSession(song);
