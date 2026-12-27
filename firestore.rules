@@ -2,10 +2,12 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
     
-    // Helper function to check if user is admin
+    // Helper function to check if user is verified admin
     function isAdmin() {
-      return request.auth != null && 
-             request.auth.token.email == 'prabhakararyan2007@gmail.com';
+      return request.auth != null &&
+             request.auth.token.email_verified == true &&
+             (request.auth.token.email == 'prabhakararyan2007@gmail.com' ||
+              request.auth.token.email == 'prabhakaraaryan2007@gmail.com');
     }
     
     // 1. Users collection (Private profiles, playlists, favorites)
@@ -26,13 +28,14 @@ service cloud.firestore {
       // Allow everyone to read songs so catalogue streams for all users
       allow read: if true;
       
-      // Allow creator uploads, stream link edits, and deletions from Studio & Dashboard
-      allow create, update, delete: if true;
+      // Only verified admins can create, edit, or delete catalogue songs
+      allow create, update, delete: if isAdmin();
     }
 
     // 3. Deleted songs blacklist & sync registry (Ensures deleted tracks stay deleted across devices)
     match /deleted_songs/{songId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow write: if isAdmin();
     }
     
     // 4. Fallback rule

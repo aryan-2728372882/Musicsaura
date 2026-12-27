@@ -11,13 +11,14 @@
 
   if (!("serviceWorker" in navigator) || !isSecureContext) return;
 
-  const SW_URL = "/service-worker.js?build=114";
+  const SW_URL = "/service-worker.js?build=115";
   const bootTime = Date.now();
+  const hadControllerAtBoot = !!navigator.serviceWorker.controller;
   let refreshing = false;
 
-  // Automatically pick up critical updates when idle/at boot (within first 8s or while paused)
+  // Reload ONLY when an existing service worker is replaced during initial boot while idle
   navigator.serviceWorker.addEventListener("controllerchange", () => {
-    if (refreshing) return;
+    if (refreshing || !hadControllerAtBoot) return;
     const isPlayingNow = window._musicsaura_audio && !window._musicsaura_audio.paused;
     if (!isPlayingNow && Date.now() - bootTime < 8000) {
       refreshing = true;
@@ -41,14 +42,10 @@
       if (reg.waiting) {
         reg.waiting.postMessage({ type: "SKIP_WAITING" });
       }
-      await reg.update().catch(() => {});
 
-      // Request permanent storage persistence to prevent auto-eviction of downloaded songs
       if (navigator.storage && navigator.storage.persist) {
         navigator.storage.persist().catch(() => {});
       }
-    } catch (err) {
-      // Silent error handling
-    }
+    } catch {}
   });
 })();

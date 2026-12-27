@@ -3,7 +3,7 @@ import {
   auth, db, isAdmin, onAuthStateChanged,
   collection, getDocs, query, orderBy, limit, onSnapshot, deleteDoc, doc, updateDoc
 } from "./firebase-config.js";
-import { player, formatTime, prewarmAllOfflineTracks, isTV, isTVDevice } from "./player.js";
+import { player, formatTime, prewarmAllOfflineTracks, isTV, isTVDevice, normalizeUrl, evictOfflineBlobCache } from "./player.js";
 import {
   saveTrackToStorage,
   deleteTrackFromStorage,
@@ -197,9 +197,29 @@ function updateOfflineBanner() {
 /* ── ROBUST CONCURRENT-SAFE DOWNLOAD QUEUE MANAGER ── */
 const downloadQueue = [];
 const activeDownloads = new Set();
+const activeDownloadControllers = new Map();
 const queuedSongIds = new Set();
 const activeDownloadTimestamps = new Map();
 const MAX_CONCURRENT_DOWNLOADS = 2; // Optimal concurrency for mobile CDNs and avoids socket exhaustion
+
+function safeCssEscape(val) {
+  const s = String(val || "");
+  if (typeof CSS !== "undefined" && typeof CSS.escape === "function") return CSS.escape(s);
+  return s.replace(/["\\\]\[]/g, "\\$&");
+}
+
+function sanitizeMediaUrl(url, fallback = "assets/logo.png") {
+  const raw = String(url || "").trim();
+  if (!raw) return fallback;
+  if (raw.startsWith("assets/") || raw.startsWith("/assets/") || raw.startsWith("blob:") || raw.startsWith("data:image/")) {
+    return raw;
+  }
+  try {
+    const parsed = new URL(raw, location.origin);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") return parsed.href;
+  } catch {}
+  return fallback;
+}
 
 // Request permanent persistence and restore offline metadata from IndexedDB immediately on startup
 requestPersistentStorage();
@@ -219,7 +239,8 @@ export async function toggleOfflineStorage(song) {
   // 1. If song is already downloaded, remove it
   if (isSongOffline(song)) {
     try {
-      await deleteTrackFromStorage(songId);
+      await deleteTrackFromStorage(song);
+      evictOfflineBlobCache(song);
       const currentList = getOfflineSongs().filter((s) => (s.id || s.link) !== songId);
       localStorage.setItem(OFFLINE_STORAGE_KEY, JSON.stringify(currentList));
 
@@ -236,6 +257,11 @@ export async function toggleOfflineStorage(song) {
     const startedAt = activeDownloadTimestamps.get(songId) || 0;
     // Auto-recover if download has been stuck for more than 45 seconds
     if (startedAt > 0 && Date.now() - startedAt > 45000) {
+      const oldController = activeDownloadControllers.get(songId);
+      if (oldController) {
+        try { oldController.abort(); } catch {}
+        activeDownloadControllers.delete(songId);
+      }
       activeDownloads.delete(songId);
       queuedSongIds.delete(songId);
       activeDownloadTimestamps.delete(songId);
@@ -269,39 +295,40 @@ async function processDownloadQueue() {
   const song = downloadQueue.shift();
   if (!song) return;
   const songId = song.id || song.link;
+  const workerToken = Symbol(songId);
   queuedSongIds.delete(songId);
   activeDownloads.add(songId);
   activeDownloadTimestamps.set(songId, Date.now());
+  const normalizedLink = normalizeUrl(song.link);
 
   updateOfflineIcons(song, "downloading");
 
-  // Run download in background worker with guaranteed cleanup via top-level try...finally
   (async () => {
+    const runController = new AbortController();
+    runController._token = workerToken;
+    activeDownloadControllers.set(songId, runController);
     try {
       let blob = null;
       let attempts = 0;
       const maxAttempts = 3;
 
-      while (!blob && attempts < maxAttempts) {
+      while (!blob && attempts < maxAttempts && !runController.signal.aborted) {
         attempts++;
         try {
-          const controller = new AbortController();
-          const timeoutId = setTimeout(() => controller.abort(), 45000); // 45s per attempt
-
-          // Bypass Service Worker proxy via _dl query param & X-Download-Mode header
-          // This allows full 40+ Mbps direct streaming from CDN with zero browser/SW socket throttling
-          const downloadUrl = song.link.includes("?")
-            ? `${song.link}&_dl=${Date.now()}`
-            : `${song.link}?_dl=${Date.now()}`;
+          const timeoutId = setTimeout(() => runController.abort(), 45000);
+          const downloadUrl = normalizedLink.includes("?")
+            ? `${normalizedLink}&_dl=${Date.now()}`
+            : `${normalizedLink}?_dl=${Date.now()}`;
 
           const res = await fetch(downloadUrl, {
-            signal: controller.signal,
+            signal: runController.signal,
             mode: "cors",
             cache: "no-store"
           });
           clearTimeout(timeoutId);
 
-          if (res.ok) {
+          const ct = (res.headers.get("Content-Type") || "").toLowerCase();
+          if (res.ok && !ct.includes("text/html")) {
             const b = await res.blob();
             if (b && b.size > 10240) {
               blob = b;
@@ -309,34 +336,38 @@ async function processDownloadQueue() {
             }
           }
         } catch {
+          if (runController.signal.aborted) break;
           if (attempts < maxAttempts) {
             await new Promise((r) => setTimeout(r, 1000 * attempts));
           }
         }
       }
 
+      if (runController.signal.aborted) return;
+
       if (!blob) {
         updateOfflineIcons(song, "not-downloaded");
         player.showToast(`❌ Failed to download "${song.title}". Please check connection.`, 4000);
-        return; // will execute finally block below, clearing activeDownloads
+        return;
       }
 
-      // Save track into both IndexedDB and Cache API
-      await saveTrackToStorage(song, blob);
-      prewarmAllOfflineTracks();
+      const savedOk = await saveTrackToStorage(song, blob);
+      if (!savedOk) {
+        updateOfflineIcons(song, "not-downloaded");
+        player.showToast(`❌ Storage full or blocked: could not save "${song.title}".`, 4000);
+        return;
+      }
 
-      // Cache thumbnail image for offline UI
       if (song.thumbnail && !song.thumbnail.startsWith("assets/")) {
         try {
-          const tRes = await fetch(song.thumbnail, { mode: "no-cors" });
-          if (tRes) {
+          const tRes = await fetch(song.thumbnail, { mode: "cors" });
+          if (tRes && tRes.ok) {
             const cache = await caches.open(OFFLINE_CACHE_NAME);
             await cache.put(song.thumbnail, tRes);
           }
         } catch {}
       }
 
-      // ATOMIC UPDATE to localStorage metadata (read fresh list to avoid overwriting concurrent downloads!)
       const freshList = getOfflineSongs();
       const existingIdx = freshList.findIndex((s) => (s.id || s.link) === songId);
       if (existingIdx >= 0) {
@@ -360,9 +391,11 @@ async function processDownloadQueue() {
       updateOfflineIcons(song, "not-downloaded");
       player.showToast(`❌ Could not save "${song.title}": ${saveErr.message}`, 3500);
     } finally {
-      activeDownloads.delete(songId);
-      activeDownloadTimestamps.delete(songId);
-      // Advance next download in queue
+      if (activeDownloadControllers.get(songId)?._token === workerToken) {
+        activeDownloadControllers.delete(songId);
+        activeDownloads.delete(songId);
+        activeDownloadTimestamps.delete(songId);
+      }
       processDownloadQueue();
     }
   })();
@@ -400,13 +433,17 @@ function updateOfflineIcons(song, state) {
   }
 
   // Grid cards
-  document.querySelectorAll(`.song-card[data-id="${songId}"] .card-offline-btn`).forEach((btn) => {
+  document.querySelectorAll(`.song-card[data-id="${safeCssEscape(songId)}"] .card-offline-btn`).forEach((btn) => {
     btn.classList.toggle("active", isOff || isDownloading || isQueued);
     btn.classList.toggle("is-downloading", isDownloading || isQueued);
     btn.title = titleText;
     const icon = btn.querySelector(".material-icons");
     if (icon) icon.textContent = iconName;
   });
+
+  const activeSong = player.getState().currentSong;
+  const activeId = activeSong ? (activeSong.id || activeSong.link) : null;
+  if (activeId !== songId) return;
 
   // Footer player offline button
   if (playerOfflineBtn) {
@@ -471,11 +508,15 @@ function updateHeartIcons(song, isFav) {
   const songId = song.id || song.link;
 
   // Grid cards
-  document.querySelectorAll(`.song-card[data-id="${songId}"] .card-fav-btn:not(.card-offline-btn)`).forEach((btn) => {
+  document.querySelectorAll(`.song-card[data-id="${safeCssEscape(songId)}"] .card-fav-btn:not(.card-offline-btn)`).forEach((btn) => {
     btn.classList.toggle("active", isFav);
     const icon = btn.querySelector(".material-icons");
     if (icon) icon.textContent = isFav ? "favorite" : "favorite_border";
   });
+
+  const activeSong = player.getState().currentSong;
+  const activeId = activeSong ? (activeSong.id || activeSong.link) : null;
+  if (activeId !== songId) return;
 
   // Footer player heart
   if (playerHeartBtn) {
@@ -887,7 +928,7 @@ function rebuildAllCatalogues() {
   });
 
   // Re-render the active view with latest songs
-  if (!searchGrid.hidden && (searchInp?.value || mobileSearchInp?.value)) {
+  if (searchGrid && !searchGrid.hidden && (searchInp?.value || mobileSearchInp?.value)) {
     searchSongs(searchInp?.value || mobileSearchInp?.value);
   } else {
     renderGenre(activeGenre);
@@ -1138,8 +1179,13 @@ function renderSongList(container, songs, emptyMsg = "No tracks available.") {
   container._songs = cleanSongs;
 
   if (container._chunkTimer) {
-    clearTimeout(container._chunkTimer);
+    if (container._chunkIsIdle && typeof cancelIdleCallback === "function") {
+      cancelIdleCallback(container._chunkTimer);
+    } else {
+      clearTimeout(container._chunkTimer);
+    }
     container._chunkTimer = null;
+    container._chunkIsIdle = false;
   }
 
   if (!cleanSongs.length) {
@@ -1174,18 +1220,23 @@ function renderSongList(container, songs, emptyMsg = "No tracks available.") {
 
       if (currentOffset < cleanSongs.length) {
         if (typeof requestIdleCallback === "function") {
+          container._chunkIsIdle = true;
           container._chunkTimer = requestIdleCallback(appendNextChunk, { timeout: 120 });
         } else {
+          container._chunkIsIdle = false;
           container._chunkTimer = setTimeout(appendNextChunk, 20);
         }
       } else {
         container._chunkTimer = null;
+        container._chunkIsIdle = false;
       }
     };
 
     if (typeof requestIdleCallback === "function") {
+      container._chunkIsIdle = true;
       container._chunkTimer = requestIdleCallback(appendNextChunk, { timeout: 120 });
     } else {
+      container._chunkIsIdle = false;
       container._chunkTimer = setTimeout(appendNextChunk, 20);
     }
   }
@@ -1418,7 +1469,7 @@ function searchSongs(query) {
     return terms.every((term) => searchTarget.includes(term));
   });
 
-  renderSongList(searchGrid, matches, `No songs found matching "${escapeHtml(query)}". Try another track title, artist, or genre.`);
+  renderSongList(searchGrid, matches, `No songs found matching "${query}". Try another track title, artist, or genre.`);
   grid.hidden = true;
   grid.style.display = "none";
   searchGrid.hidden = false;
@@ -1562,7 +1613,8 @@ if (clearCacheBtn) {
     try {
       if ("caches" in window) {
         const keys = await caches.keys();
-        await Promise.all(keys.map((k) => caches.delete(k)));
+        // Preserve OFFLINE_CACHE_NAME so user-downloaded tracks stay intact
+        await Promise.all(keys.filter((k) => k !== OFFLINE_CACHE_NAME).map((k) => caches.delete(k)));
       }
       if ("serviceWorker" in navigator) {
         const regs = await navigator.serviceWorker.getRegistrations();
@@ -1803,6 +1855,7 @@ function updateQueueDrawer() {
           }
           return;
         }
+        player.removeFromUserQueue(qIdx);
         player.playSong(song, null, currentIndex, true);
         updateQueueDrawer();
       });
@@ -1937,10 +1990,20 @@ player.onSectionChange((nextGenre) => {
 // ── NETWORK CHANGE DETECTORS (ONLINE / OFFLINE) ──
 window.addEventListener("online", () => {
   updateOfflineBanner();
+  if (searchGrid && !searchGrid.hidden && (searchInp?.value || mobileSearchInp?.value)) {
+    searchSongs(searchInp?.value || mobileSearchInp?.value);
+  } else {
+    renderGenre(activeGenre);
+  }
 });
 
 window.addEventListener("offline", () => {
   updateOfflineBanner();
+  if (searchGrid && !searchGrid.hidden && (searchInp?.value || mobileSearchInp?.value)) {
+    searchSongs(searchInp?.value || mobileSearchInp?.value);
+  } else {
+    renderGenre(activeGenre);
+  }
 });
 
 /* ── SEARCH INPUT EVENTS ── */
@@ -2064,8 +2127,9 @@ player.subscribe((state) => {
   if (state.currentSong) {
     if (fsTitle) fsTitle.textContent = state.currentSong.title || "Untitled";
     if (fsArtist) fsArtist.textContent = state.currentSong.artist || "MusicsAura";
-    if (fsArtwork) fsArtwork.src = state.currentSong.thumbnail || "assets/logo.png";
-    if (fsGlow) fsGlow.style.backgroundImage = `url("${state.currentSong.thumbnail || "assets/logo.png"}")`;
+    const safeThumb = sanitizeMediaUrl(state.currentSong.thumbnail);
+    if (fsArtwork) fsArtwork.src = safeThumb;
+    if (fsGlow) fsGlow.style.backgroundImage = `url("${safeThumb.replace(/["\\)]/g, "")}")`;
 
     const isFav = isFavorite(state.currentSong);
     updateHeartIcons(state.currentSong, isFav);
@@ -2204,6 +2268,15 @@ onAuthStateChanged(auth, (user) => {
     // 3. Build initial catalogue & render IMMEDIATELY (under 15ms!)
     rebuildAllCatalogues();
 
+    const requestedGenre = (() => {
+      try {
+        const g = (new URL(location.href).searchParams.get("genre") || "").toLowerCase().trim();
+        return (g && (GENRE_FILES[g] || g === "favorites" || g === "queue")) ? g : null;
+      } catch {
+        return null;
+      }
+    })();
+
     const offList = getOfflineSongs();
     if (!navigator.onLine && offList.length > 0) {
       const counts = {};
@@ -2212,10 +2285,13 @@ onAuthStateChanged(auth, (user) => {
         counts[g] = (counts[g] || 0) + 1;
       });
       const bestGenre = Object.keys(counts).sort((a, b) => counts[b] - counts[a])[0];
-      const targetGenre = (bestGenre && (GENRE_FILES[bestGenre] || bestGenre === "favorites")) ? bestGenre : DEFAULT_GENRE;
+      const targetGenre = requestedGenre || ((bestGenre && (GENRE_FILES[bestGenre] || bestGenre === "favorites")) ? bestGenre : DEFAULT_GENRE);
       selectGenre(targetGenre);
       renderGenre(targetGenre);
       player.showToast("✈️ Offline Mode: Showing downloaded songs in their sections", 3500);
+    } else if (requestedGenre) {
+      selectGenre(requestedGenre);
+      renderGenre(requestedGenre);
     } else {
       renderGenre(DEFAULT_GENRE);
     }

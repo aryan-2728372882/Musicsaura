@@ -1,6 +1,7 @@
-// service-worker.js — MusicsAura 3.0 Offline-First PWA Engine (100% Airplane Mode Immune)
-const APP_SHELL_CACHE = "musicsaura-shell-v114";
+// service-worker.js — MusicsAura 3.0 Offline-First PWA Engine
+const APP_SHELL_CACHE = "musicsaura-shell-v115";
 const OFFLINE_PWA_STORAGE = "musicsaura-pwa-storage-v2";
+const ALLOWED_GENRES = ["hindi", "punjabi", "vibe", "haryanvi", "rap", "bhojpuri"];
 
 const PRECACHE_ASSETS = [
   "/",
@@ -9,6 +10,7 @@ const PRECACHE_ASSETS = [
   "/auth.html",
   "/user-dashboard.html",
   "/admin-dashboard.html",
+  "/404.html",
   "/styles/styles.css",
   "/assets/fonts/material-icons.ttf",
   "/scripts/app.js",
@@ -19,6 +21,10 @@ const PRECACHE_ASSETS = [
   "/scripts/firebase/firebase-auth.js",
   "/scripts/firebase/firebase-firestore.js",
   "/scripts/sw-manager.js",
+  "/scripts/upload.js",
+  "/scripts/admin.js",
+  "/scripts/user.js",
+  "/scripts/github-sync.js",
   "/manifest.json",
   "/assets/logo.png",
   "/assets/favicon.ico",
@@ -31,7 +37,7 @@ const PRECACHE_ASSETS = [
 ];
 
 function isValidAssetResponse(pathname, res) {
-  if (!res || !res.ok) return false;
+  if (!res || res.status !== 200) return false;
   const ct = (res.headers.get("Content-Type") || "").toLowerCase();
   if (pathname.endsWith(".css")) return ct.includes("css");
   if (pathname.endsWith(".js")) return ct.includes("javascript") || ct.includes("ecmascript");
@@ -76,7 +82,6 @@ self.addEventListener("install", (event) => {
               return;
             }
           } catch {}
-          // Rescue from previous shell cache if offline or network glitched during SW update
           await copyAssetFromPreviousShellCache(cache, asset);
         })
       );
@@ -107,7 +112,6 @@ async function matchShellAsset(cache, candidates) {
     const hit = await cache.match(key, { ignoreSearch: true });
     if (hit) return hit;
   }
-  // Cross-cache fallback if an upgrade happened mid-flight
   try {
     const names = await caches.keys();
     for (const name of names) {
@@ -123,16 +127,13 @@ async function matchShellAsset(cache, candidates) {
   return null;
 }
 
-// ─── HELPER: SLICE RANGE FOR ANDROID/IOS PARTIAL AUDIO PLAYBACK ──
+// ─── HELPER: ZERO-OOM BLOB RANGE SLICING (RFC 9110) ──────────────
 async function handleAudioRangeRequest(cachedResponse, rangeHeader) {
   try {
-    const arrayBuffer = await cachedResponse.arrayBuffer();
-    const total = arrayBuffer.byteLength;
-    const parts = rangeHeader.replace(/bytes=/, "").split("-");
-    const start = parseInt(parts[0], 10) || 0;
-    const end = parts[1] ? parseInt(parts[1], 10) : total - 1;
-
-    if (start >= total || end >= total) {
+    const blob = await cachedResponse.blob();
+    const total = blob.size;
+    const match = /^bytes=(\d*)-(\d*)$/i.exec(String(rangeHeader || "").trim());
+    if (!match || total === 0 || (match[1] === "" && match[2] === "")) {
       return new Response(null, {
         status: 416,
         statusText: "Range Not Satisfiable",
@@ -140,13 +141,32 @@ async function handleAudioRangeRequest(cachedResponse, rangeHeader) {
       });
     }
 
-    const chunk = arrayBuffer.slice(start, end + 1);
+    let start;
+    let end;
+    if (match[1] === "") {
+      const suffix = parseInt(match[2], 10);
+      if (!Number.isFinite(suffix) || suffix <= 0) {
+        return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${total}` } });
+      }
+      start = Math.max(0, total - suffix);
+      end = total - 1;
+    } else {
+      start = parseInt(match[1], 10);
+      end = match[2] !== "" ? parseInt(match[2], 10) : total - 1;
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= total || end < start) {
+        return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${total}` } });
+      }
+      end = Math.min(end, total - 1);
+    }
+
+    const chunk = blob.slice(start, end + 1);
     const headers = new Headers(cachedResponse.headers);
+    headers.delete("Content-Encoding");
     headers.set("Content-Range", `bytes ${start}-${end}/${total}`);
     headers.set("Accept-Ranges", "bytes");
-    headers.set("Content-Length", chunk.byteLength.toString());
+    headers.set("Content-Length", chunk.size.toString());
     if (!headers.get("Content-Type")) {
-      headers.set("Content-Type", "audio/mpeg");
+      headers.set("Content-Type", blob.type || "audio/mpeg");
     }
     headers.set("Access-Control-Allow-Origin", "*");
 
@@ -160,55 +180,61 @@ async function handleAudioRangeRequest(cachedResponse, rangeHeader) {
   }
 }
 
+async function matchOfflineAudio(request, url) {
+  const offlineCache = await caches.open(OFFLINE_PWA_STORAGE);
+  const rawUrl = url.href.split("?")[0];
+  return (
+    (await offlineCache.match(request, { ignoreSearch: true })) ||
+    (await offlineCache.match(rawUrl, { ignoreSearch: true })) ||
+    (await offlineCache.match(url.pathname, { ignoreSearch: true }))
+  );
+}
+
 // ─── FETCH: ROUTED BY TYPE (NO MIME CORRUPTION & TOTAL OFFLINE) ───
 self.addEventListener("fetch", (event) => {
   const { request } = event;
   if (request.method !== "GET") return;
 
   const url = new URL(request.url);
+  const lowerPath = url.pathname.toLowerCase();
+  const isFileGardenHost = url.hostname === "file.garden" || url.hostname.endsWith(".file.garden");
 
-  // 1. AUDIO STREAM & DOWNLOADS (File Garden & In-App Downloaded Songs)
+  // 1. AUDIO STREAM & DOWNLOADS (Explicitly exclude images on file.garden)
+  const isAudioExt =
+    lowerPath.endsWith(".mp3") ||
+    lowerPath.endsWith(".wav") ||
+    lowerPath.endsWith(".ogg") ||
+    lowerPath.endsWith(".m4a") ||
+    lowerPath.endsWith(".aac") ||
+    lowerPath.endsWith(".flac") ||
+    lowerPath.endsWith(".webm");
   const isAudio =
-    request.destination === "audio" ||
-    url.pathname.endsWith(".mp3") ||
-    url.pathname.endsWith(".wav") ||
-    url.pathname.endsWith(".ogg") ||
-    url.hostname.includes("file.garden");
+    request.destination !== "image" &&
+    (request.destination === "audio" || isAudioExt || isFileGardenHost);
 
   if (isAudio) {
     if (url.searchParams.has("_dl")) {
       return;
     }
 
-    // Online Direct Streaming: Bypass SW for native CDN Range streaming
-    if (navigator.onLine) {
-      return;
-    }
-
-    // Offline Mode: Serve from offline PWA storage
     event.respondWith(
       (async () => {
+        // Always serve explicitly saved offline tracks immediately (immune to lie-fi)
         try {
-          const offlineCache = await caches.open(OFFLINE_PWA_STORAGE);
-          const rawUrl = url.href.split("?")[0];
-          const cached =
-            (await offlineCache.match(request, { ignoreSearch: true })) ||
-            (await offlineCache.match(rawUrl, { ignoreSearch: true })) ||
-            (await offlineCache.match(url.pathname, { ignoreSearch: true }));
-
-          if (cached) {
+          const cached = await matchOfflineAudio(request, url);
+          if (cached && (!navigator.onLine || cached.headers.get("X-Offline-Saved") === "1")) {
             const range = request.headers.get("range");
             if (range) {
               return await handleAudioRangeRequest(cached.clone(), range);
             }
-
             const headers = new Headers(cached.headers);
             headers.set("Access-Control-Allow-Origin", "*");
             headers.set("Accept-Ranges", "bytes");
+            headers.delete("Content-Encoding");
+            headers.delete("Content-Length");
             if (!headers.get("Content-Type")) {
               headers.set("Content-Type", "audio/mpeg");
             }
-
             return new Response(cached.clone().body, {
               status: cached.status || 200,
               statusText: cached.statusText || "OK",
@@ -216,6 +242,18 @@ self.addEventListener("fetch", (event) => {
             });
           }
         } catch {}
+
+        try {
+          return await fetch(request);
+        } catch {
+          try {
+            const fallback = await matchOfflineAudio(request, url);
+            if (fallback) {
+              const range = request.headers.get("range");
+              return range ? await handleAudioRangeRequest(fallback.clone(), range) : fallback.clone();
+            }
+          } catch {}
+        }
 
         return new Response(null, {
           status: 404,
@@ -226,8 +264,8 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // 2a. LOCAL MATERIAL ICONS FONT (Guaranteed 0ms Offline Delivery)
-  const isLocalFont = url.pathname.includes("material-icons") && url.pathname.endsWith(".ttf");
+  // 2a. LOCAL MATERIAL ICONS FONT
+  const isLocalFont = lowerPath.includes("material-icons") && lowerPath.endsWith(".ttf");
   const isRemoteMaterialFont =
     url.hostname === "fonts.gstatic.com" &&
     (url.href.toLowerCase().includes("material") || url.href.toLowerCase().includes("fluhrq6"));
@@ -248,14 +286,16 @@ self.addEventListener("fetch", (event) => {
           }
           const headers = new Headers(cachedFont.headers);
           headers.set("Content-Type", "font/ttf");
+          headers.delete("Content-Encoding");
+          headers.delete("Content-Length");
           headers.set("Access-Control-Allow-Origin", "*");
           return new Response(cachedFont.clone().body, { status: 200, headers });
         }
 
         try {
           const net = await fetch(request);
-          if (net && net.ok) {
-            cache.put(request, net.clone());
+          if (net && net.status === 200) {
+            event.waitUntil(cache.put(request, net.clone()));
             return net;
           }
         } catch {}
@@ -266,7 +306,7 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // 2b. GOOGLE FONTS CSS & WOFF2 (Instant Offline Fallback - Zero 10s Timeout or MIME Corruption)
+  // 2b. GOOGLE FONTS CSS & WOFF2
   if (url.hostname === "fonts.googleapis.com" || url.hostname === "fonts.gstatic.com") {
     event.respondWith(
       (async () => {
@@ -280,8 +320,8 @@ self.addEventListener("fetch", (event) => {
             const tid = setTimeout(() => controller.abort(), 1200);
             const netRes = await fetch(request, { signal: controller.signal });
             clearTimeout(tid);
-            if (netRes && netRes.ok) {
-              cache.put(request, netRes.clone());
+            if (netRes && netRes.status === 200) {
+              event.waitUntil(cache.put(request, netRes.clone()));
               return netRes;
             }
           } catch {}
@@ -300,32 +340,52 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // 2c. CROSS-ORIGIN IMAGES WHEN OFFLINE (Serve saved song artwork or local logo fallback)
+  // 2c. CROSS-ORIGIN IMAGES (Serve saved artwork offline or on lie-fi fetch failure)
   if (url.origin !== self.location.origin) {
-    if (request.destination === "image" && !navigator.onLine) {
+    if (request.destination === "image") {
       event.respondWith(
         (async () => {
-          try {
-            const offlineCache = await caches.open(OFFLINE_PWA_STORAGE);
-            const savedThumb =
-              (await offlineCache.match(request, { ignoreSearch: true })) ||
-              (await offlineCache.match(url.href));
-            if (savedThumb) return savedThumb.clone();
-          } catch {}
+          if (!navigator.onLine) {
+            try {
+              const offlineCache = await caches.open(OFFLINE_PWA_STORAGE);
+              const savedThumb =
+                (await offlineCache.match(request, { ignoreSearch: true })) ||
+                (await offlineCache.match(url.href));
+              if (savedThumb) return savedThumb.clone();
+            } catch {}
 
-          const shellCache = await caches.open(APP_SHELL_CACHE);
-          const fallbackLogo = await matchShellAsset(shellCache, [
-            "/assets/logo.png",
-            new URL("/assets/logo.png", self.location.origin).href
-          ]);
-          return fallbackLogo ? fallbackLogo.clone() : new Response("", { status: 404 });
+            const shellCache = await caches.open(APP_SHELL_CACHE);
+            const fallbackLogo = await matchShellAsset(shellCache, [
+              "/assets/logo.png",
+              new URL("/assets/logo.png", self.location.origin).href
+            ]);
+            return fallbackLogo ? fallbackLogo.clone() : new Response("", { status: 404 });
+          }
+
+          try {
+            return await fetch(request);
+          } catch {
+            try {
+              const offlineCache = await caches.open(OFFLINE_PWA_STORAGE);
+              const savedThumb =
+                (await offlineCache.match(request, { ignoreSearch: true })) ||
+                (await offlineCache.match(url.href));
+              if (savedThumb) return savedThumb.clone();
+            } catch {}
+            const shellCache = await caches.open(APP_SHELL_CACHE);
+            const fallbackLogo = await matchShellAsset(shellCache, [
+              "/assets/logo.png",
+              new URL("/assets/logo.png", self.location.origin).href
+            ]);
+            return fallbackLogo ? fallbackLogo.clone() : new Response("", { status: 404 });
+          }
         })()
       );
     }
     return;
   }
 
-  // 3. NAVIGATION REQUESTS (Instant Offline App Launch across all pages)
+  // 3. NAVIGATION REQUESTS
   if (request.mode === "navigate") {
     event.respondWith(
       (async () => {
@@ -340,11 +400,13 @@ self.addEventListener("fetch", (event) => {
 
         if (cached) {
           if (navigator.onLine) {
-            fetch(request)
-              .then((res) => {
-                if (isValidAssetResponse(url.pathname, res)) cache.put(request, res);
-              })
-              .catch(() => {});
+            event.waitUntil(
+              fetch(request)
+                .then((res) => {
+                  if (isValidAssetResponse(url.pathname, res)) return cache.put(request, res);
+                })
+                .catch(() => {})
+            );
           }
           return cached.clone();
         }
@@ -352,7 +414,7 @@ self.addEventListener("fetch", (event) => {
         try {
           const networkRes = await fetch(request);
           if (isValidAssetResponse(url.pathname, networkRes)) {
-            cache.put(request, networkRes.clone());
+            event.waitUntil(cache.put(request, networkRes.clone()));
             return networkRes;
           }
         } catch {}
@@ -366,8 +428,8 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // 4. STYLESHEET REQUESTS (Instant Cache-First Delivery with Strict CSS Validation)
-  const isCSS = request.destination === "style" || url.pathname.endsWith(".css");
+  // 4. STYLESHEET REQUESTS (Never overwrite /styles/styles.css with unrelated CSS files)
+  const isCSS = request.destination === "style" || lowerPath.endsWith(".css");
   if (isCSS) {
     event.respondWith(
       (async () => {
@@ -375,20 +437,23 @@ self.addEventListener("fetch", (event) => {
         const cached = await matchShellAsset(cache, [
           request,
           url.pathname,
-          "/styles/styles.css",
-          new URL("/styles/styles.css", self.location.origin).href
+          url.href.split("?")[0]
         ]);
 
-        if (cached && isValidAssetResponse("/styles/styles.css", cached)) {
+        if (cached && isValidAssetResponse(url.pathname, cached)) {
           if (navigator.onLine) {
-            fetch(request)
-              .then((res) => {
-                if (isValidAssetResponse(url.pathname, res)) {
-                  cache.put(request, res.clone());
-                  cache.put("/styles/styles.css", res);
-                }
-              })
-              .catch(() => {});
+            event.waitUntil(
+              fetch(request)
+                .then((res) => {
+                  if (isValidAssetResponse(url.pathname, res)) {
+                    return Promise.all([
+                      cache.put(request, res.clone()),
+                      cache.put(url.pathname, res)
+                    ]);
+                  }
+                })
+                .catch(() => {})
+            );
           }
           const mime = (cached.headers.get("Content-Type") || "").toLowerCase();
           if (mime.includes("text/css")) {
@@ -408,8 +473,12 @@ self.addEventListener("fetch", (event) => {
         try {
           const networkRes = await fetch(request);
           if (isValidAssetResponse(url.pathname, networkRes)) {
-            cache.put(request, networkRes.clone());
-            cache.put("/styles/styles.css", networkRes.clone());
+            event.waitUntil(
+              Promise.all([
+                cache.put(request, networkRes.clone()),
+                cache.put(url.pathname, networkRes.clone())
+              ])
+            );
             return networkRes;
           }
         } catch {}
@@ -423,8 +492,8 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // 5. JAVASCRIPT MODULES & SCRIPTS (Instant Cache-First Delivery)
-  const isScript = request.destination === "script" || url.pathname.endsWith(".js");
+  // 5. JAVASCRIPT MODULES & SCRIPTS
+  const isScript = request.destination === "script" || lowerPath.endsWith(".js");
   if (isScript) {
     event.respondWith(
       (async () => {
@@ -437,14 +506,18 @@ self.addEventListener("fetch", (event) => {
 
         if (cached && isValidAssetResponse(url.pathname, cached)) {
           if (navigator.onLine) {
-            fetch(request)
-              .then((res) => {
-                if (isValidAssetResponse(url.pathname, res)) {
-                  cache.put(request, res.clone());
-                  cache.put(url.pathname, res);
-                }
-              })
-              .catch(() => {});
+            event.waitUntil(
+              fetch(request)
+                .then((res) => {
+                  if (isValidAssetResponse(url.pathname, res)) {
+                    return Promise.all([
+                      cache.put(request, res.clone()),
+                      cache.put(url.pathname, res)
+                    ]);
+                  }
+                })
+                .catch(() => {})
+            );
           }
           const mime = (cached.headers.get("Content-Type") || "").toLowerCase();
           if (mime.includes("javascript")) {
@@ -464,8 +537,12 @@ self.addEventListener("fetch", (event) => {
         try {
           const networkRes = await fetch(request);
           if (isValidAssetResponse(url.pathname, networkRes)) {
-            cache.put(request, networkRes.clone());
-            cache.put(url.pathname, networkRes.clone());
+            event.waitUntil(
+              Promise.all([
+                cache.put(request, networkRes.clone()),
+                cache.put(url.pathname, networkRes.clone())
+              ])
+            );
             return networkRes;
           }
         } catch {}
@@ -479,7 +556,7 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // 6. ALL OTHER SAME-ORIGIN STATIC ASSETS (Images, Manifest, JSONs - Instant Cache-First)
+  // 6. ALL OTHER SAME-ORIGIN STATIC ASSETS (Images, Manifest, JSONs)
   event.respondWith(
     (async () => {
       const cache = await caches.open(APP_SHELL_CACHE);
@@ -491,11 +568,13 @@ self.addEventListener("fetch", (event) => {
 
       if (cached) {
         if (navigator.onLine) {
-          fetch(request)
-            .then((res) => {
-              if (isValidAssetResponse(url.pathname, res)) cache.put(request, res);
-            })
-            .catch(() => {});
+          event.waitUntil(
+            fetch(request)
+              .then((res) => {
+                if (isValidAssetResponse(url.pathname, res)) return cache.put(request, res);
+              })
+              .catch(() => {})
+          );
         }
         return cached.clone();
       }
@@ -503,7 +582,7 @@ self.addEventListener("fetch", (event) => {
       try {
         const networkRes = await fetch(request);
         if (isValidAssetResponse(url.pathname, networkRes)) {
-          cache.put(request, networkRes.clone());
+          event.waitUntil(cache.put(request, networkRes.clone()));
           return networkRes;
         }
       } catch {}
@@ -513,20 +592,20 @@ self.addEventListener("fetch", (event) => {
   );
 });
 
-// ─── MESSAGE: IMMEDIATE ACTIVATION ON UPDATE & CACHE PURGE ─────────
+// ─── MESSAGE: IMMEDIATE ACTIVATION ON UPDATE & ALLOWLISTED PURGE ───
 self.addEventListener("message", (event) => {
   if (event.data?.type === "SKIP_WAITING") {
     self.skipWaiting();
   } else if (event.data?.type === "PURGE_JSON_CACHE") {
-    const genre = (event.data?.genre || "").toLowerCase();
+    const genre = String(event.data?.genre || "").toLowerCase().trim();
     caches.open(APP_SHELL_CACHE).then((cache) => {
-      if (genre) {
-        cache.delete(`/jsons/${genre}.json`);
-        cache.delete(`jsons/${genre}.json`);
-      } else {
-        ["hindi", "punjabi", "vibe", "haryanvi", "rap", "bhojpuri"].forEach((g) => {
-          cache.delete(`/jsons/${g}.json`);
-          cache.delete(`jsons/${g}.json`);
+      if (genre && ALLOWED_GENRES.includes(genre)) {
+        cache.delete(`/jsons/${genre}.json`, { ignoreSearch: true });
+        cache.delete(`jsons/${genre}.json`, { ignoreSearch: true });
+      } else if (!genre) {
+        ALLOWED_GENRES.forEach((g) => {
+          cache.delete(`/jsons/${g}.json`, { ignoreSearch: true });
+          cache.delete(`jsons/${g}.json`, { ignoreSearch: true });
         });
       }
     }).catch(() => {});

@@ -98,6 +98,8 @@ const activeCatalogTitles   = new Set();
 async function clearDeletedMarkers(title, link) {
   const linkKey = normalizeUrlKey(link);
   const titleKey = normalizeKey(title);
+  if (linkKey) deletedLinks.delete(linkKey);
+  if (titleKey) deletedTitles.delete(titleKey);
   try {
     const snapshot = await getDocs(collection(db, "deleted_songs"));
     await Promise.all(snapshot.docs
@@ -107,8 +109,7 @@ async function clearDeletedMarkers(title, link) {
           (data.title && normalizeKey(data.title) === titleKey);
       })
       .map((entry) => deleteDoc(doc(db, "deleted_songs", entry.id))));
-  } catch (err) {
-  }
+  } catch {}
 }
 
 function normalizeKey(str) {
@@ -1429,8 +1430,8 @@ function createMasterSongElement(song) {
       if (!confirm(`Are you sure you want to permanently delete "${song.title}" from MusicsAura?`)) return;
 
       try {
-        // 1. Delete this specific doc from Firestore 'songs'
-        if (songId && !songId.startsWith("json_")) {
+        // 1. Delete this specific doc from Firestore 'songs' (only valid Firestore doc IDs)
+        if (songId && !songId.startsWith("json_") && !songId.startsWith("local_") && !songId.includes("/")) {
           try {
             await deleteDoc(doc(db, "songs", songId));
           } catch {}

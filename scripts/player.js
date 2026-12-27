@@ -26,8 +26,10 @@ export function isTVDevice() {
       return true;
     }
   }
-  if (typeof localStorage !== "undefined" && localStorage.getItem("musicsaura_tv_mode") === "true") {
-    return true;
+  if (typeof localStorage !== "undefined") {
+    const pref = localStorage.getItem("musicsaura_tv_mode");
+    if (pref === "on" || pref === "true") return true;
+    if (pref === "off" || pref === "false") return false;
   }
   return false;
 }
@@ -832,6 +834,23 @@ function updateProgress() {
   } else {
     if (progressFill) progressFill.style.width = "0%";
     if (seekBar) seekBar.value = 0;
+  }
+}
+
+export function evictOfflineBlobCache(songOrId) {
+  if (!songOrId) return;
+  const link = typeof songOrId === "string" ? songOrId : (songOrId.link || "");
+  const id = typeof songOrId === "object" ? (songOrId.id || songOrId.link) : songOrId;
+  const norm = link ? normalizeUrl(link) : "";
+  const keys = [id, String(id || "").split("?")[0], link, link.split("?")[0], norm, norm.split("?")[0]].filter(Boolean);
+  const revoked = new Set();
+  for (const k of keys) {
+    const url = offlineBlobUrlCache.get(k);
+    if (url && !revoked.has(url)) {
+      revoked.add(url);
+      try { URL.revokeObjectURL(url); } catch {}
+    }
+    offlineBlobUrlCache.delete(k);
   }
 }
 
@@ -2347,12 +2366,19 @@ function bindDeckEvents(deck) {
       const retrySrc = deck.src;
       if (retrySrc) {
         corsBypassedUrls.add(retrySrc);
-        if (deck._hasMediaSource && deck === activeDeck && !userPaused && !wasInterruptedBySystem) {
-          // Element already wired into WebAudio would output silence without CORS; swap to clean native element
-          const cur = deck.currentTime || 0;
-          const fresh = rebuildDecksAndPipelineSync(retrySrc, cur);
-          fresh.play().catch(() => {});
-          return;
+        if (deck._hasMediaSource && !userPaused && !wasInterruptedBySystem) {
+          if (deck === activeDeck) {
+            const cur = deck.currentTime || 0;
+            const fresh = rebuildDecksAndPipelineSync(retrySrc, cur);
+            fresh.play().catch(() => {});
+            return;
+          }
+          if (isTransitioning && deck === standbyDeck) {
+            cancelAnyTransition();
+            const fresh = rebuildDecksAndPipelineSync(retrySrc, 0);
+            fresh.play().catch(() => {});
+            return;
+          }
         }
         deck.load();
         if (deck === activeDeck && !userPaused && !wasInterruptedBySystem) {

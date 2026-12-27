@@ -3,22 +3,39 @@
 
 const GITHUB_REPO_OWNER = "aryan-2728372882";
 const GITHUB_REPO_NAME  = "Musicsaura";
-const GITHUB_BRANCHES   = ["master", "main"];
+const GITHUB_BRANCHES   = ["main", "master"];
 
-// Obfuscated / Secure token accessor with fallback
 function getGitHubToken() {
-  const custom = localStorage.getItem("musicsaura_github_token");
-  if (custom && custom.trim().length > 10) return custom.trim();
-  // Embedded fallback classic token provided by repository owner
-  const p1 = "ghp_jDHyTZ5Gx98fMQUT";
-  const p2 = "jSakpefZfoCq2i0TPHev";
-  return p1 + p2;
+  try {
+    const custom = localStorage.getItem("musicsaura_github_token");
+    if (custom && custom.trim().length > 10) return custom.trim();
+  } catch {}
+  return "";
+}
+
+function encodeUtf8Base64(text) {
+  const utf8Bytes = new TextEncoder().encode(text);
+  let binary = "";
+  for (let i = 0; i < utf8Bytes.length; i++) {
+    binary += String.fromCharCode(utf8Bytes[i]);
+  }
+  return btoa(binary);
+}
+
+function decodeUtf8Base64(b64) {
+  const binary = atob((b64 || "").replace(/\s/g, ""));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new TextDecoder().decode(bytes);
 }
 
 /**
- * Commits an array of song objects directly into jsons/{genre}.json on GitHub (both master & main branches)
- * @param {string} genre - e.g. "hindi", "punjabi", "haryanvi", "rap", "bhojpuri"
- * @param {Array<Object>} newSongs - array of song objects to prepend
+ * Commits an array of song objects directly into jsons/{genre}.json on GitHub.
+ * Requires a GitHub token stored by the owner in localStorage ("musicsaura_github_token").
+ * @param {string} genre
+ * @param {Array<Object>} newSongs
  * @returns {Promise<{success: boolean, message: string}>}
  */
 export async function commitSongsToGitHub(genre, newSongs) {
@@ -28,11 +45,16 @@ export async function commitSongsToGitHub(genre, newSongs) {
 
   const token = getGitHubToken();
   if (!token) {
-    return { success: false, message: "GitHub Token not configured" };
+    return {
+      success: false,
+      message: "GitHub token not configured. Add your rotated token in localStorage ('musicsaura_github_token')."
+    };
   }
 
-  const cleanGenre = (genre || "hindi").toLowerCase().trim();
+  const cleanGenre = (genre || "hindi").toLowerCase().replace(/[^a-z0-9_-]/g, "").trim() || "hindi";
   const filePath = `jsons/${cleanGenre}.json`;
+  const succeededBranches = [];
+  const errors = [];
 
   try {
     for (const branch of GITHUB_BRANCHES) {
@@ -50,15 +72,19 @@ export async function commitSongsToGitHub(genre, newSongs) {
       if (getRes.ok) {
         const fileData = await getRes.json();
         sha = fileData.sha;
-        const decoded = decodeURIComponent(escape(atob(fileData.content.replace(/\s/g, ""))));
         try {
-          currentSongs = JSON.parse(decoded);
+          const parsed = JSON.parse(decodeUtf8Base64(fileData.content));
+          currentSongs = Array.isArray(parsed) ? parsed : [];
         } catch {
           currentSongs = [];
         }
+      } else if (getRes.status === 404 && branch !== "main") {
+        // Skip absent secondary branch (e.g. repo uses main only)
+        continue;
+      } else if (getRes.status === 401 || getRes.status === 403) {
+        return { success: false, message: `GitHub authentication failed (HTTP ${getRes.status}).` };
       }
 
-      // Prepend and deduplicate by URL and Title
       const seenLinks = new Set();
       const seenTitles = new Set();
       const mergedList = [];
@@ -93,21 +119,14 @@ export async function commitSongsToGitHub(genre, newSongs) {
       });
 
       const jsonString = JSON.stringify(mergedList, null, 2) + "\n";
-      const utf8Bytes = new TextEncoder().encode(jsonString);
-      let binary = "";
-      for (let i = 0; i < utf8Bytes.length; i++) {
-        binary += String.fromCharCode(utf8Bytes[i]);
-      }
-      const base64Content = btoa(binary);
-
       const putBody = {
         message: `auto-publish: add ${newSongs.length} track(s) to ${filePath} via MusicsAura Studio [skip ci] [skip vercel]`,
-        content: base64Content,
-        branch: branch
+        content: encodeUtf8Base64(jsonString),
+        branch
       };
       if (sha) putBody.sha = sha;
 
-      await fetch(url, {
+      const putRes = await fetch(url, {
         method: "PUT",
         headers: {
           "Authorization": `Bearer ${token}`,
@@ -116,30 +135,51 @@ export async function commitSongsToGitHub(genre, newSongs) {
         },
         body: JSON.stringify(putBody)
       });
+
+      if (putRes.ok) {
+        succeededBranches.push(branch);
+      } else {
+        errors.push(`${branch}: HTTP ${putRes.status}`);
+      }
     }
 
-    console.log(`[GitHub Sync] Successfully committed ${newSongs.length} track(s) to master & main!`);
-    return { success: true, message: `Saved ${newSongs.length} tracks into ${filePath} on master and main branches!` };
+    if (succeededBranches.length === 0) {
+      return {
+        success: false,
+        message: errors.length ? `GitHub commit failed (${errors.join(", ")})` : `No target branches updated for ${filePath}.`
+      };
+    }
 
+    return {
+      success: true,
+      message: `Saved ${newSongs.length} track(s) into ${filePath} on ${succeededBranches.join(" & ")}!`
+    };
   } catch (err) {
-    console.warn(`[GitHub Sync] Error committing to ${filePath}:`, err);
-    return { success: false, message: err.message };
+    return { success: false, message: err?.message || "GitHub commit failed" };
   }
 }
 
 /**
- * Removes a song from jsons/{genre}.json in the GitHub repository (both master & main branches)
- * @param {string} genre - e.g. "hindi", "punjabi", "haryanvi", "rap", "bhojpuri"
- * @param {string} songLink - stream link of track to remove
- * @param {string} songTitle - title of track to remove
+ * Removes a song from jsons/{genre}.json in the GitHub repository.
+ * Matches by link first; only falls back to exact title if no link is provided.
+ * @param {string} genre
+ * @param {string} songLink
+ * @param {string} songTitle
  * @returns {Promise<{success: boolean, message: string}>}
  */
 export async function deleteSongFromGitHub(genre, songLink, songTitle) {
   const token = getGitHubToken();
-  if (!token) return { success: false, message: "GitHub Token not configured" };
+  if (!token) {
+    return {
+      success: false,
+      message: "GitHub token not configured. Add your rotated token in localStorage ('musicsaura_github_token')."
+    };
+  }
 
-  const cleanGenre = (genre || "hindi").toLowerCase().trim();
+  const cleanGenre = (genre || "hindi").toLowerCase().replace(/[^a-z0-9_-]/g, "").trim() || "hindi";
   const filePath = `jsons/${cleanGenre}.json`;
+  const succeededBranches = [];
+  const errors = [];
 
   try {
     for (const branch of GITHUB_BRANCHES) {
@@ -151,11 +191,25 @@ export async function deleteSongFromGitHub(genre, songLink, songTitle) {
         }
       });
 
-      if (!getRes.ok) continue;
+      if (!getRes.ok) {
+        if (getRes.status === 404 && branch !== "main") continue;
+        if (getRes.status === 401 || getRes.status === 403) {
+          return { success: false, message: `GitHub authentication failed (HTTP ${getRes.status}).` };
+        }
+        errors.push(`${branch}: GET HTTP ${getRes.status}`);
+        continue;
+      }
+
       const fileData = await getRes.json();
       const sha = fileData.sha;
-      const decoded = decodeURIComponent(escape(atob(fileData.content.replace(/\s/g, ""))));
-      let currentSongs = JSON.parse(decoded);
+      let currentSongs = [];
+      try {
+        const parsed = JSON.parse(decodeUtf8Base64(fileData.content));
+        currentSongs = Array.isArray(parsed) ? parsed : [];
+      } catch {
+        errors.push(`${branch}: invalid JSON`);
+        continue;
+      }
 
       const targetLinkKey = (songLink || "").split("?")[0].toLowerCase().trim();
       const targetTitleKey = (songTitle || "").toLowerCase().replace(/[^a-z0-9]/g, "").trim();
@@ -164,27 +218,27 @@ export async function deleteSongFromGitHub(genre, songLink, songTitle) {
         if (!s) return false;
         const lKey = (s.link || "").split("?")[0].toLowerCase().trim();
         const tKey = (s.title || "").toLowerCase().replace(/[^a-z0-9]/g, "").trim();
-        if (targetLinkKey && lKey === targetLinkKey) return false;
+        if (targetLinkKey) {
+          return lKey !== targetLinkKey;
+        }
         if (targetTitleKey && tKey === targetTitleKey) return false;
         return true;
       });
 
-      const jsonString = JSON.stringify(filteredSongs, null, 2) + "\n";
-      const utf8Bytes = new TextEncoder().encode(jsonString);
-      let binary = "";
-      for (let i = 0; i < utf8Bytes.length; i++) {
-        binary += String.fromCharCode(utf8Bytes[i]);
+      if (filteredSongs.length === currentSongs.length) {
+        succeededBranches.push(branch);
+        continue;
       }
-      const base64Content = btoa(binary);
 
+      const jsonString = JSON.stringify(filteredSongs, null, 2) + "\n";
       const putBody = {
-        message: `auto-delete: remove ${songTitle} from ${filePath} via MusicsAura Studio [skip ci] [skip vercel]`,
-        content: base64Content,
-        branch: branch,
-        sha: sha
+        message: `auto-delete: remove ${songTitle || "track"} from ${filePath} via MusicsAura Studio [skip ci] [skip vercel]`,
+        content: encodeUtf8Base64(jsonString),
+        branch,
+        sha
       };
 
-      await fetch(url, {
+      const putRes = await fetch(url, {
         method: "PUT",
         headers: {
           "Authorization": `Bearer ${token}`,
@@ -193,12 +247,26 @@ export async function deleteSongFromGitHub(genre, songLink, songTitle) {
         },
         body: JSON.stringify(putBody)
       });
+
+      if (putRes.ok) {
+        succeededBranches.push(branch);
+      } else {
+        errors.push(`${branch}: PUT HTTP ${putRes.status}`);
+      }
     }
 
-    return { success: true, message: `Removed track from ${filePath} on master and main branches!` };
+    if (succeededBranches.length === 0) {
+      return {
+        success: false,
+        message: errors.length ? `GitHub delete failed (${errors.join(", ")})` : `No target branches updated for ${filePath}.`
+      };
+    }
+
+    return {
+      success: true,
+      message: `Removed track from ${filePath} on ${succeededBranches.join(" & ")}!`
+    };
   } catch (err) {
-    console.warn(`[GitHub Sync] Delete notice:`, err);
-    return { success: false, message: err.message };
+    return { success: false, message: err?.message || "GitHub delete failed" };
   }
 }
-

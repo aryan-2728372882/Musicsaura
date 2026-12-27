@@ -8,20 +8,43 @@ const CACHE_NAME = "musicsaura-pwa-storage-v2";
 
 let dbPromise = null;
 
+function normalizeStorageUrl(url) {
+  if (!url) return "";
+  let clean = String(url).trim();
+  if (clean.startsWith("http://")) clean = "https://" + clean.slice(7);
+  clean = clean.replace(/\.webm(?=[\?&#]|$)/gi, "").replace(/%2Ewebm(?=[\?&#]|$)/gi, "");
+  try {
+    let decoded;
+    try { decoded = decodeURI(clean); } catch { decoded = clean; }
+    const u = new URL(encodeURI(decoded));
+    const host = u.hostname.toLowerCase();
+    if (host.includes("dropbox.com")) {
+      if (host === "www.dropbox.com") u.hostname = "dl.dropboxusercontent.com";
+      u.searchParams.set("raw", "1");
+      u.searchParams.delete("dl");
+      return u.toString();
+    }
+    if (host.includes("file.garden") || host.includes("supabase.co")) {
+      u.searchParams.delete("download");
+      u.searchParams.delete("dl");
+      return u.toString();
+    }
+    return u.toString();
+  } catch {
+    return clean;
+  }
+}
+
 // ─── 1. REQUEST PERSISTENT STORAGE ────────────────────────────────
-// Guarantees mobile browsers (Android Chrome, iOS Safari) will NEVER auto-evict downloads
 export async function requestPersistentStorage() {
   if (navigator.storage && navigator.storage.persist) {
     try {
       const isPersisted = await navigator.storage.persisted();
       if (!isPersisted) {
-        const granted = await navigator.storage.persist();
-        return granted;
+        return await navigator.storage.persist();
       }
       return isPersisted;
-    } catch (err) {
-      console.warn("[StorageDB] Persist request error:", err);
-    }
+    } catch {}
   }
   return false;
 }
@@ -30,13 +53,19 @@ export async function requestPersistentStorage() {
 export function getDB() {
   if (dbPromise) return dbPromise;
 
-  dbPromise = new Promise((resolve, reject) => {
+  dbPromise = new Promise((resolve) => {
     if (!("indexedDB" in window)) {
-      console.warn("[StorageDB] IndexedDB not available in this environment.");
+      dbPromise = null;
       return resolve(null);
     }
 
-    const request = indexedDB.open(DB_NAME, DB_VERSION);
+    let request;
+    try {
+      request = indexedDB.open(DB_NAME, DB_VERSION);
+    } catch {
+      dbPromise = null;
+      return resolve(null);
+    }
 
     request.onupgradeneeded = (event) => {
       const db = event.target.result;
@@ -44,7 +73,6 @@ export function getDB() {
         const store = db.createObjectStore(STORE_NAME, { keyPath: "id" });
         store.createIndex("link", "link", { unique: false });
         store.createIndex("savedAt", "savedAt", { unique: false });
-        console.log("[StorageDB] Object store created successfully.");
       }
     };
 
@@ -57,8 +85,13 @@ export function getDB() {
       resolve(db);
     };
 
-    request.onerror = (event) => {
-      console.error("[StorageDB] Failed to open IndexedDB:", event.target.error);
+    request.onerror = () => {
+      dbPromise = null;
+      resolve(null);
+    };
+
+    request.onblocked = () => {
+      dbPromise = null;
       resolve(null);
     };
   });
@@ -66,7 +99,7 @@ export function getDB() {
   return dbPromise;
 }
 
-// ─── 6. LIST ALL PERSISTED TRACKS FROM INDEXEDDB ─────────────────
+// ─── 3. LIST ALL PERSISTED TRACKS FROM INDEXEDDB ─────────────────
 export async function getAllPersistedTracks() {
   try {
     const db = await getDB();
@@ -78,28 +111,31 @@ export async function getAllPersistedTracks() {
         const req = store.getAll();
         req.onsuccess = () => resolve(req.result || []);
         req.onerror = () => resolve([]);
-      } catch (e) {
-        console.warn('[StorageDB] getAllPersistedTracks notice:', e);
+      } catch {
         resolve([]);
       }
     });
-  } catch (err) {
-    console.warn('[StorageDB] getAllPersistedTracks error:', err);
+  } catch {
     return [];
   }
 }
 
-// ─── 3. SAVE TRACK TO DUAL-LAYER STORAGE (IndexedDB + Cache API) ───
+// ─── 4. SAVE TRACK TO DUAL-LAYER STORAGE (IndexedDB + Cache API) ───
 export async function saveTrackToStorage(song, blob) {
   if (!song || !song.link || !blob) return false;
 
   const id = song.id || song.link;
+  const normalizedLink = normalizeStorageUrl(song.link);
   const baseLink = song.link.split("?")[0];
+  const baseNormalized = normalizedLink.split("?")[0];
+  const contentType = blob.type && blob.type.startsWith("audio/") ? blob.type : "audio/mpeg";
 
-  // Request persistence in background
   requestPersistentStorage();
 
-  // Layer 1: Store in IndexedDB (immune to standard browser HTTP cache purges)
+  let idbOk = false;
+  let cacheOk = false;
+
+  // Layer 1: IndexedDB
   try {
     const db = await getDB();
     if (db) {
@@ -111,53 +147,51 @@ export async function saveTrackToStorage(song, blob) {
           title: song.title || "Unknown Track",
           artist: song.artist || "MusicsAura",
           link: song.link,
+          normalizedLink,
           baseLink,
           thumbnail: song.thumbnail || "",
           genre: song.genre || "offline",
-          blob, // Binary Audio Blob directly in DB
+          blob,
           size: blob.size,
           savedAt: Date.now()
         };
-        const req = store.put(record);
-        req.onsuccess = () => resolve();
-        req.onerror = (e) => reject(e.target.error);
+        store.put(record);
+        tx.oncomplete = () => resolve();
+        tx.onerror = (e) => reject(e?.target?.error || new Error("IndexedDB write failed"));
+        tx.onabort = (e) => reject(e?.target?.error || new Error("IndexedDB transaction aborted"));
       });
-      console.log(`[StorageDB] Saved "${song.title}" to IndexedDB.`);
+      idbOk = true;
     }
-  } catch (dbErr) {
-    console.warn("[StorageDB] IndexedDB put notice:", dbErr);
-  }
+  } catch {}
 
-  // Layer 2: Store in Cache API (for Service Worker offline interception & streaming)
+  // Layer 2: Cache API
   try {
     if ("caches" in window) {
       const cache = await caches.open(CACHE_NAME);
       const audioResponse = new Response(blob, {
         headers: {
-          "Content-Type": "audio/mpeg",
+          "Content-Type": contentType,
           "Content-Length": blob.size.toString(),
           "Access-Control-Allow-Origin": "*",
           "Accept-Ranges": "bytes",
-          // Marker used by the service worker to identify explicitly saved offline files
           "X-Offline-Saved": "1"
         }
       });
-      await cache.put(song.link, audioResponse.clone());
-      await cache.put(baseLink, audioResponse);
-      console.log(`[StorageDB] Saved "${song.title}" to Cache API.`);
+      const keys = Array.from(new Set([song.link, baseLink, normalizedLink, baseNormalized].filter(Boolean)));
+      for (const k of keys) {
+        await cache.put(k, audioResponse.clone());
+      }
+      cacheOk = true;
     }
-  } catch (cacheErr) {
-    console.warn("[StorageDB] Cache API put notice:", cacheErr);
-  }
+  } catch {}
 
-  return true;
+  return idbOk || cacheOk;
 }
 
-// ─── 4. RETRIEVE TRACK AUDIO BLOB ─────────────────────────────────
+// ─── 5. RETRIEVE TRACK AUDIO BLOB ─────────────────────────────────
 export async function getTrackBlobFromStorage(idOrLink, song = null) {
   if (!idOrLink && !song) return null;
 
-  // Extract all possible identifier variations
   let targetId = "";
   let targetLink = "";
   let targetTitle = "";
@@ -177,15 +211,16 @@ export async function getTrackBlobFromStorage(idOrLink, song = null) {
     if (song.title) targetTitle = targetTitle || song.title;
   }
 
+  const normalizedLink = normalizeStorageUrl(targetLink);
   const rawLink = targetLink ? targetLink.split("?")[0] : "";
+  const rawNorm = normalizedLink ? normalizedLink.split("?")[0] : "";
   const rawId = targetId ? String(targetId).split("?")[0] : "";
 
-  // Layer 1: Check IndexedDB (Primary & Permanent Storage)
+  // Layer 1: IndexedDB
   try {
     const db = await getDB();
     if (db) {
-      // 1. Try direct primary key lookups
-      const keysToTry = Array.from(new Set([targetId, targetLink, rawLink, rawId].filter(Boolean)));
+      const keysToTry = Array.from(new Set([targetId, targetLink, rawLink, normalizedLink, rawNorm, rawId].filter(Boolean)));
       for (const k of keysToTry) {
         const track = await new Promise((resolve) => {
           try {
@@ -204,9 +239,7 @@ export async function getTrackBlobFromStorage(idOrLink, song = null) {
         }
       }
 
-      // 2. Try index lookup on 'link'
-      const linksToTry = Array.from(new Set([targetLink, rawLink, targetId, rawId].filter(Boolean)));
-      for (const l of linksToTry) {
+      for (const l of keysToTry) {
         const track = await new Promise((resolve) => {
           try {
             const tx = db.transaction(STORE_NAME, "readonly");
@@ -229,35 +262,45 @@ export async function getTrackBlobFromStorage(idOrLink, song = null) {
         }
       }
 
-      // 3. Resilient fallback scan: matches ID, link, baseLink or normalized title
-      const allTracks = await getAllPersistedTracks();
-      for (const t of allTracks) {
-        if (!t || !t.blob || t.blob.size <= 10240) continue;
-        const tId = t.id || "";
-        const tLink = t.link || "";
-        const tBase = t.baseLink || (tLink ? tLink.split("?")[0] : "");
-        const tTitle = (t.title || "").toLowerCase().trim();
-
-        const matches =
-          (targetId && (tId === targetId || tId === rawId)) ||
-          (targetLink && (tLink === targetLink || tBase === rawLink)) ||
-          (rawLink && (tBase === rawLink || (tLink && tLink.split("?")[0] === rawLink))) ||
-          (targetTitle && tTitle && tTitle === targetTitle.toLowerCase().trim());
-
-        if (matches) {
-          return t.blob;
+      // Cursor scan avoids holding every blob in memory simultaneously
+      const cursorMatch = await new Promise((resolve) => {
+        try {
+          const tx = db.transaction(STORE_NAME, "readonly");
+          const store = tx.objectStore(STORE_NAME);
+          const req = store.openCursor();
+          req.onsuccess = (ev) => {
+            const cursor = ev.target.result;
+            if (!cursor) return resolve(null);
+            const t = cursor.value;
+            if (t && t.blob && t.blob.size > 10240) {
+              const tId = t.id || "";
+              const tLink = t.link || "";
+              const tNorm = t.normalizedLink || normalizeStorageUrl(tLink);
+              const tBase = t.baseLink || (tLink ? tLink.split("?")[0] : "");
+              const tTitle = (t.title || "").toLowerCase().trim();
+              const matches =
+                (targetId && (tId === targetId || tId === rawId)) ||
+                (targetLink && (tLink === targetLink || tBase === rawLink || tNorm === normalizedLink)) ||
+                (rawLink && (tBase === rawLink || tLink.split("?")[0] === rawLink)) ||
+                (targetTitle && tTitle && tTitle === targetTitle.toLowerCase().trim());
+              if (matches) return resolve(t.blob);
+            }
+            cursor.continue();
+          };
+          req.onerror = () => resolve(null);
+        } catch {
+          resolve(null);
         }
-      }
+      });
+      if (cursorMatch) return cursorMatch;
     }
-  } catch (e) {
-    console.warn("[StorageDB] IndexedDB get notice:", e);
-  }
+  } catch {}
 
-  // Layer 2: Check Cache API (Offline Cache Fallback)
+  // Layer 2: Cache API
   try {
     if ("caches" in window) {
       const cache = await caches.open(CACHE_NAME);
-      const urlsToTry = Array.from(new Set([targetLink, rawLink, targetId, rawId].filter(Boolean)));
+      const urlsToTry = Array.from(new Set([targetLink, normalizedLink, rawLink, rawNorm, targetId, rawId].filter(Boolean)));
       for (const u of urlsToTry) {
         const cachedRes =
           (await cache.match(u, { ignoreSearch: true })) ||
@@ -266,32 +309,34 @@ export async function getTrackBlobFromStorage(idOrLink, song = null) {
         if (cachedRes && (cachedRes.ok || cachedRes.status === 200)) {
           const blob = await cachedRes.blob();
           if (blob && blob.size > 10240) {
-            rehydrateIndexedDB(targetId || targetLink, blob);
+            rehydrateIndexedDB(song || { id: targetId || targetLink, link: targetLink || targetId, title: targetTitle }, blob);
             return blob;
           }
         }
       }
     }
-  } catch (e) {
-    console.warn("[StorageDB] Cache API get notice:", e);
-  }
+  } catch {}
 
   return null;
 }
 
-// Background auto-recovery helper
-async function rehydrateIndexedDB(idOrLink, blob) {
+async function rehydrateIndexedDB(songOrId, blob) {
   try {
     const db = await getDB();
     if (!db) return;
+    const isObj = typeof songOrId === "object" && songOrId !== null;
+    const id = isObj ? (songOrId.id || songOrId.link) : songOrId;
+    const link = isObj ? (songOrId.link || songOrId.id) : songOrId;
     const tx = db.transaction(STORE_NAME, "readwrite");
-    const store = tx.objectStore(STORE_NAME);
-    const id = typeof idOrLink === "string" ? idOrLink : (idOrLink.id || idOrLink.link);
-    const link = typeof idOrLink === "string" ? idOrLink : (idOrLink.link || idOrLink.id);
-    store.put({
+    tx.objectStore(STORE_NAME).put({
       id,
+      title: (isObj && songOrId.title) || "Unknown Track",
+      artist: (isObj && songOrId.artist) || "MusicsAura",
       link,
+      normalizedLink: normalizeStorageUrl(link),
       baseLink: link ? link.split("?")[0] : id,
+      thumbnail: (isObj && songOrId.thumbnail) || "",
+      genre: (isObj && songOrId.genre) || "offline",
       blob,
       size: blob.size,
       savedAt: Date.now()
@@ -299,79 +344,124 @@ async function rehydrateIndexedDB(idOrLink, blob) {
   } catch {}
 }
 
-// ─── 5. DELETE TRACK FROM STORAGE ─────────────────────────────────
-export async function deleteTrackFromStorage(idOrLink) {
-  if (!idOrLink) return;
-  const rawTarget = typeof idOrLink === "string" ? idOrLink.split("?")[0] : "";
-  const idStr = typeof idOrLink === "string" ? idOrLink : (idOrLink.id || idOrLink.link);
+// ─── 6. DELETE TRACK FROM STORAGE ─────────────────────────────────
+export async function deleteTrackFromStorage(idOrLinkOrSong) {
+  if (!idOrLinkOrSong) return;
 
-  // Delete from IndexedDB
+  const isObj = typeof idOrLinkOrSong === "object" && idOrLinkOrSong !== null;
+  const idStr = isObj ? (idOrLinkOrSong.id || "") : String(idOrLinkOrSong);
+  const linkStr = isObj ? (idOrLinkOrSong.link || "") : (String(idOrLinkOrSong).startsWith("http") ? String(idOrLinkOrSong) : "");
+  const normLink = linkStr ? normalizeStorageUrl(linkStr) : "";
+  const rawLink = linkStr ? linkStr.split("?")[0] : "";
+  const rawNorm = normLink ? normLink.split("?")[0] : "";
+  const rawId = idStr ? idStr.split("?")[0] : "";
+  const keys = Array.from(new Set([idStr, rawId, linkStr, rawLink, normLink, rawNorm].filter(Boolean)));
+
+  // Delete from IndexedDB (await transaction completion)
   try {
     const db = await getDB();
     if (db) {
-      const tx = db.transaction(STORE_NAME, "readwrite");
-      const store = tx.objectStore(STORE_NAME);
-      if (idStr) store.delete(idStr);
-      if (rawTarget && rawTarget !== idStr) store.delete(rawTarget);
+      await new Promise((resolve) => {
+        try {
+          const tx = db.transaction(STORE_NAME, "readwrite");
+          const store = tx.objectStore(STORE_NAME);
+          for (const k of keys) {
+            store.delete(k);
+          }
+          if (linkStr && store.indexNames.contains("link")) {
+            const idx = store.index("link");
+            const req = idx.getAllKeys(linkStr);
+            req.onsuccess = () => {
+              (req.result || []).forEach((foundKey) => store.delete(foundKey));
+            };
+          }
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+          tx.onabort = () => resolve();
+        } catch {
+          resolve();
+        }
+      });
     }
-  } catch (e) {
-    console.warn("[StorageDB] IndexedDB delete notice:", e);
-  }
+  } catch {}
 
   // Delete from Cache API
   try {
     if ("caches" in window) {
       const cache = await caches.open(CACHE_NAME);
-      if (idStr) await cache.delete(idStr, { ignoreSearch: true });
-      if (rawTarget && rawTarget !== idStr) await cache.delete(rawTarget, { ignoreSearch: true });
+      for (const k of keys) {
+        if (k.startsWith("http://") || k.startsWith("https://") || k.startsWith("/")) {
+          await cache.delete(k, { ignoreSearch: true });
+        }
+      }
     }
-  } catch (e) {
-    console.warn("[StorageDB] Cache API delete notice:", e);
-  }
+  } catch {}
 }
 
 // ─── 7. RESTORE / SYNC METADATA FOR PWA SURVIVAL ─────────────────
-// Ensures PWA standalone mode and browser eviction never clears downloaded songs
 export async function syncOfflineMetadataWithIndexedDB(OFFLINE_STORAGE_KEY) {
   try {
-    const persistedTracks = await getAllPersistedTracks();
-    if (!persistedTracks || persistedTracks.length === 0) return [];
+    const db = await getDB();
+    if (!db) return [];
+
+    // Use cursor to read metadata without keeping all blobs retained in memory
+    const persistedMeta = await new Promise((resolve) => {
+      const out = [];
+      try {
+        const tx = db.transaction(STORE_NAME, "readonly");
+        const req = tx.objectStore(STORE_NAME).openCursor();
+        req.onsuccess = (ev) => {
+          const cursor = ev.target.result;
+          if (!cursor) return resolve(out);
+          const t = cursor.value;
+          if (t && (t.id || t.link)) {
+            out.push({
+              id: t.id || t.link,
+              title: t.title || "Unknown Track",
+              artist: t.artist || "MusicsAura",
+              link: t.link,
+              thumbnail: t.thumbnail || "",
+              genre: t.genre || "offline"
+            });
+          }
+          cursor.continue();
+        };
+        req.onerror = () => resolve(out);
+      } catch {
+        resolve(out);
+      }
+    });
 
     let localList = [];
     try {
       localList = JSON.parse(localStorage.getItem(OFFLINE_STORAGE_KEY) || "[]");
     } catch {}
 
-    const localMap = new Map();
-    localList.forEach((s) => {
-      if (s) localMap.set(s.id || s.link, s);
-    });
+    const persistedIds = new Set(persistedMeta.map((t) => t.id));
+    const persistedLinks = new Set(persistedMeta.map((t) => (t.link || "").split("?")[0]).filter(Boolean));
+    const mergedMap = new Map();
 
-    let modified = false;
-    persistedTracks.forEach((t) => {
-      const trackId = t.id || t.link;
-      if (!localMap.has(trackId)) {
-        // Missing in localStorage! Restore it from permanent IndexedDB!
-        localMap.set(trackId, {
-          id: trackId,
-          title: t.title,
-          artist: t.artist,
-          link: t.link,
-          thumbnail: t.thumbnail,
-          genre: t.genre || "offline"
-        });
-        modified = true;
+    for (const s of localList) {
+      if (!s) continue;
+      const sid = s.id || s.link;
+      const slink = (s.link || "").split("?")[0];
+      if (persistedIds.has(sid) || (slink && persistedLinks.has(slink))) {
+        mergedMap.set(sid, s);
       }
-    });
+    }
 
-    const merged = Array.from(localMap.values());
-    if (modified || localList.length !== merged.length) {
+    for (const t of persistedMeta) {
+      if (!mergedMap.has(t.id)) {
+        mergedMap.set(t.id, t);
+      }
+    }
+
+    const merged = Array.from(mergedMap.values());
+    if (localList.length !== merged.length) {
       localStorage.setItem(OFFLINE_STORAGE_KEY, JSON.stringify(merged));
-      console.log(`[StorageDB] Restored ${merged.length} downloaded tracks from IndexedDB into PWA storage.`);
     }
     return merged;
-  } catch (err) {
-    console.warn("[StorageDB] Sync metadata error:", err);
+  } catch {
     return [];
   }
 }

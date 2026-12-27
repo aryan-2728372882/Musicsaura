@@ -1,6 +1,6 @@
 import {
   auth, db, isAdmin, onAuthStateChanged, signOut,
-  collection, query, where, orderBy, getDocs, addDoc, updateDoc, deleteDoc, doc, serverTimestamp, writeBatch
+  collection, query, where, orderBy, limit, getDocs, addDoc, updateDoc, deleteDoc, doc, serverTimestamp, writeBatch
 } from "./firebase-config.js";
 import { commitSongsToGitHub, deleteSongFromGitHub } from "./github-sync.js";
 
@@ -373,10 +373,11 @@ async function loadUploadedSongs() {
           const res = await fetch(g.file);
           if (res.ok) {
             const list = await res.json();
-            list.forEach((s) => {
+            list.forEach((s, idx) => {
               if (s && s.link) {
                 const key = s.link.split("?")[0].toLowerCase().trim();
-                songMap.set(key, { ...s, genre: s.genre || g.genre, source: "json" });
+                const gName = (s.genre || g.genre || "hindi").toLowerCase();
+                songMap.set(key, { ...s, id: s.id || `json_${gName}_${idx}`, genre: s.genre || g.genre, source: "json" });
               }
             });
           }
@@ -499,9 +500,10 @@ function renderSongsTable(songs) {
         </div>
       </td>
       <td>
-        <select class="admin-genre-select" data-id="${song.id || ""}" data-link="${escapeHtml(song.link || "")}" title="Change Music Section">
+        <select class="admin-genre-select" data-id="${escapeHtml(song.id || "")}" data-link="${escapeHtml(song.link || "")}" title="Change Music Section">
           <option value="Hindi" ${genreLower === "hindi" ? "selected" : ""}>Hindi Hits</option>
           <option value="Punjabi" ${genreLower === "punjabi" ? "selected" : ""}>Punjabi Vibes</option>
+          <option value="Vibe" ${genreLower === "vibe" ? "selected" : ""}>Vibe / Dance</option>
           <option value="Haryanvi" ${genreLower === "haryanvi" ? "selected" : ""}>Haryanvi Swag</option>
           <option value="Rap" ${genreLower === "rap" ? "selected" : ""}>Desi Rap</option>
           <option value="Bhojpuri" ${genreLower === "bhojpuri" ? "selected" : ""}>Bhojpuri Hits</option>
@@ -509,12 +511,12 @@ function renderSongsTable(songs) {
       </td>
       <td>${dateStr}</td>
       <td>
-        <a href="${song.link}" target="_blank" rel="noopener" class="action-btn" title="Direct Audio Stream">
+        <a href="${escapeHtml((/^https?:\/\//i.test(song.link || "") ? song.link : "#"))}" target="_blank" rel="noopener" class="action-btn" title="Direct Audio Stream">
           <span class="material-icons">open_in_new</span>
         </a>
       </td>
       <td>
-        <button class="action-btn delete-btn" data-id="${song.id}" title="Delete Song">
+        <button class="action-btn delete-btn" data-id="${escapeHtml(song.id || "")}" data-link="${escapeHtml(song.link || "")}" title="Delete Song">
           <span class="material-icons">delete_outline</span>
         </button>
       </td>
@@ -550,7 +552,7 @@ function renderSongsTable(songs) {
 
   // Bind delete handlers
   songsTbody.querySelectorAll(".delete-btn").forEach((btn) => {
-    btn.addEventListener("click", () => deleteSong(btn.dataset.id));
+    btn.addEventListener("click", () => deleteSong(btn.dataset.id, btn.dataset.link));
   });
 }
 
@@ -737,8 +739,8 @@ function purgeDeletedSongEverywhere(song) {
   } catch {}
 }
 
-async function deleteSong(songId) {
-  const song = allUploadedSongs.find((s) => s.id === songId);
+async function deleteSong(songId, songLink = "") {
+  const song = allUploadedSongs.find((s) => (songId && s.id === songId) || (songLink && s.link === songLink));
   if (!song) return;
 
   if (!confirm(`Are you sure you want to permanently delete "${song.title}" from MusicsAura and Firestore?`)) {
@@ -746,8 +748,10 @@ async function deleteSong(songId) {
   }
 
   try {
-    // 1. Delete this specific document from Firestore 'songs' collection
-    await deleteDoc(doc(db, "songs", songId));
+    // 1. Only call deleteDoc on real Firestore document IDs (never json_/local_ or URLs)
+    if (songId && !songId.startsWith("json_") && !songId.startsWith("local_") && !songId.includes("/")) {
+      await deleteDoc(doc(db, "songs", songId));
+    }
 
     // 2. Delete any matching duplicate documents in Firestore with the same link
     if (song.link) {

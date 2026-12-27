@@ -1,8 +1,8 @@
 // scripts/user.js — MusicsAura 3.0 User Profile Controller
 import {
   auth, db, provider,
-  onAuthStateChanged, signOut, deleteUser, reauthenticateWithPopup,
-  doc, getDoc, onSnapshot, updateDoc, deleteDoc
+  onAuthStateChanged, signOut, deleteUser, reauthenticateWithPopup, updateProfile,
+  doc, getDoc, updateDoc, deleteDoc
 } from "./firebase-config.js";
 
 const avatarEl       = document.getElementById("avatar");
@@ -17,35 +17,54 @@ const favCountEl     = document.getElementById("fav-count");
 const logoutBtn      = document.getElementById("logout");
 const deleteAccBtn   = document.getElementById("delete-account");
 
-let unsubSnapshot = null;
-let currentUid    = null;
+let currentUid = null;
 
-function stopSync() {
-  if (typeof unsubSnapshot === "function") {
-    unsubSnapshot();
-    unsubSnapshot = null;
+function sanitizeUrl(url, fallback = "assets/logo.png") {
+  const raw = String(url || "").trim();
+  if (!raw) return fallback;
+  if (raw.startsWith("assets/") || raw.startsWith("/assets/") || raw.startsWith("data:image/")) {
+    return raw;
   }
+  try {
+    const parsed = new URL(raw, location.origin);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return parsed.href;
+    }
+  } catch {}
+  return fallback;
 }
 
-async function startSync(uid) {
-  stopSync();
+function escapeHtml(str) {
+  return (str || "").toString().replace(/[&<>"']/g, (m) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  })[m]);
+}
+
+async function loadUserStats(uid, initialPhoto = null, setAvatar = null) {
   currentUid = uid;
   try {
-    // 0ms visual rendering from local cache
     const localStats = JSON.parse(localStorage.getItem("musicsaura_local_stats") || "{}");
     if (minutesEl && localStats.minutesListened) minutesEl.textContent = Math.round(localStats.minutesListened).toLocaleString();
     if (songsEl && localStats.songsPlayed) songsEl.textContent = (localStats.songsPlayed).toLocaleString();
 
-    // One-shot fetch (1 read total on profile open instead of continuous streaming)
     const snap = await getDoc(doc(db, "users", uid));
     if (snap.exists()) {
       const d = snap.data();
       if (minutesEl) minutesEl.textContent = Math.round(d.minutesListened || 0).toLocaleString();
       if (songsEl) songsEl.textContent = (d.songsPlayed || 0).toLocaleString();
+
+      if (setAvatar) {
+        const bestPhoto = initialPhoto || d.photoURL;
+        if (bestPhoto && avatarEl && avatarEl.src !== bestPhoto) {
+          setAvatar(bestPhoto);
+        }
+      }
+
+      if (initialPhoto && (!d.photoURL || d.photoURL !== initialPhoto)) {
+        updateDoc(doc(db, "users", uid), { photoURL: initialPhoto }).catch(() => {});
+      }
     }
-  } catch (err) {
-    console.warn("User stats load:", err);
-  }
+  } catch {}
 }
 
 // ─── FAVORITES MANAGEMENT ──────────────────────────────────────────
@@ -67,34 +86,39 @@ function loadFavorites() {
     favs.forEach((song, idx) => {
       const item = document.createElement("div");
       item.className = "fav-item";
-      const thumb = song.thumbnail || "assets/logo.png";
 
-      item.innerHTML = `
-        <img src="${thumb}" alt="" class="fav-thumb" onerror="this.src='assets/logo.png'">
-        <div class="fav-info">
-          <div class="fav-title">${escapeHtml(song.title)}</div>
-          <div class="fav-artist">${escapeHtml(song.artist || "Unknown")}</div>
-        </div>
-        <button class="action-btn remove-fav-btn" data-index="${idx}" title="Remove from favorites">
-          <span class="material-icons">favorite</span>
-        </button>
-      `;
+      const img = document.createElement("img");
+      img.src = sanitizeUrl(song.thumbnail);
+      img.alt = "";
+      img.className = "fav-thumb";
+      img.onerror = () => { img.onerror = null; img.src = "assets/logo.png"; };
+
+      const info = document.createElement("div");
+      info.className = "fav-info";
+      const title = document.createElement("div");
+      title.className = "fav-title";
+      title.textContent = song.title || "Untitled";
+      const artist = document.createElement("div");
+      artist.className = "fav-artist";
+      artist.textContent = song.artist || "Unknown";
+      info.append(title, artist);
+
+      const btn = document.createElement("button");
+      btn.className = "action-btn remove-fav-btn";
+      btn.dataset.index = String(idx);
+      btn.title = "Remove from favorites";
+      btn.innerHTML = `<span class="material-icons">favorite</span>`;
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        removeFavorite(idx);
+      });
+
+      item.append(img, info, btn);
       frag.appendChild(item);
     });
 
     favoritesList.replaceChildren(frag);
-
-    favoritesList.querySelectorAll(".remove-fav-btn").forEach((btn) => {
-      btn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        const index = parseInt(btn.dataset.index, 10);
-        removeFavorite(index);
-      });
-    });
-
-  } catch (err) {
-    console.error("Error reading favorites:", err);
-  }
+  } catch {}
 }
 
 function removeFavorite(index) {
@@ -104,15 +128,7 @@ function removeFavorite(index) {
     favs.splice(index, 1);
     localStorage.setItem("musicsaura_favorites", JSON.stringify(favs));
     loadFavorites();
-  } catch (e) {
-    console.error(e);
-  }
-}
-
-function escapeHtml(str) {
-  return (str || "").toString().replace(/[&<>"']/g, (m) => ({
-    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
-  })[m]);
+  } catch {}
 }
 
 // ─── DYNAMIC NAME AVATAR GENERATOR ─────────────────────────────────
@@ -144,7 +160,7 @@ export function generateNameAvatar(nameOrEmail, size = 100) {
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}">` +
     `<defs><linearGradient id="g" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="${col1}"/><stop offset="100%" stop-color="${col2}"/></linearGradient></defs>` +
     `<circle cx="${size / 2}" cy="${size / 2}" r="${size / 2}" fill="url(#g)"/>` +
-    `<text x="50%" y="50%" font-size="${fontSize}" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-weight="700" fill="#ffffff" text-anchor="middle" dominant-baseline="central">${initials}</text>` +
+    `<text x="50%" y="50%" font-size="${fontSize}" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-weight="700" fill="#ffffff" text-anchor="middle" dominant-baseline="central">${escapeHtml(initials)}</text>` +
     `</svg>`;
 
   return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
@@ -157,8 +173,8 @@ onAuthStateChanged(auth, async (user) => {
     return;
   }
 
-  const displayName = user.displayName || user.providerData?.find(p => p.displayName)?.displayName || "";
-  const email = user.email || user.providerData?.find(p => p.email)?.email || "";
+  const displayName = user.displayName || user.providerData?.find((p) => p.displayName)?.displayName || "";
+  const email = user.email || user.providerData?.find((p) => p.email)?.email || "";
   const nameAvatar = generateNameAvatar(displayName || email, 100);
 
   if (nameEl) nameEl.textContent = displayName || email?.split("@")[0] || "MusicsAura Listener";
@@ -172,36 +188,17 @@ onAuthStateChanged(auth, async (user) => {
       avatarEl.onerror = null;
       avatarEl.src = nameAvatar;
     };
-    avatarEl.src = photoUrl || nameAvatar;
+    avatarEl.src = sanitizeUrl(photoUrl, nameAvatar);
   };
 
-  const initialPhoto = user.photoURL || user.providerData?.find(p => p.photoURL)?.photoURL || user.providerData?.[0]?.photoURL || null;
+  const initialPhoto = user.photoURL || user.providerData?.find((p) => p.photoURL)?.photoURL || user.providerData?.[0]?.photoURL || null;
   setAvatar(initialPhoto);
 
-  try {
-    const snap = await getDoc(doc(db, "users", user.uid));
-    if (snap.exists()) {
-      const d = snap.data();
-      if (minutesEl) minutesEl.textContent = Math.round(d.minutesListened || 0).toLocaleString();
-      if (songsEl) songsEl.textContent = (d.songsPlayed || 0).toLocaleString();
-
-      const bestPhoto = initialPhoto || d.photoURL;
-      if (bestPhoto && avatarEl && avatarEl.src !== bestPhoto) {
-        setAvatar(bestPhoto);
-      }
-
-      // Keep Firestore user doc photo in sync with Google Auth
-      if (initialPhoto && (!d.photoURL || d.photoURL !== initialPhoto)) {
-        updateDoc(doc(db, "users", user.uid), { photoURL: initialPhoto }).catch(() => {});
-      }
-    }
-  } catch {}
-
-  startSync(user.uid);
+  await loadUserStats(user.uid, initialPhoto, setAvatar);
   loadFavorites();
 });
 
-// Update Profile Display Name
+// Update Profile Display Name (sync both Auth profile & Firestore)
 if (saveBtnEl) {
   saveBtnEl.addEventListener("click", async () => {
     const user = auth.currentUser;
@@ -216,7 +213,10 @@ if (saveBtnEl) {
     saveBtnEl.textContent = "Saving...";
 
     try {
-      await updateDoc(doc(db, "users", user.uid), { displayName: name });
+      await Promise.all([
+        updateProfile(user, { displayName: name }),
+        updateDoc(doc(db, "users", user.uid), { displayName: name })
+      ]);
       if (nameEl) nameEl.textContent = name;
       saveBtnEl.textContent = "Saved!";
       setTimeout(() => {
@@ -231,7 +231,7 @@ if (saveBtnEl) {
   });
 }
 
-// Delete Account Handler
+// Delete Account Handler (branches properly by auth provider)
 if (deleteAccBtn) {
   deleteAccBtn.addEventListener("click", async () => {
     if (!confirm("Are you sure you want to permanently delete your MusicsAura account? All saved stats will be deleted.")) {
@@ -241,13 +241,21 @@ if (deleteAccBtn) {
     const user = auth.currentUser;
     if (!user) return;
 
+    const isGoogleUser = (user.providerData || []).some((p) => p.providerId === "google.com");
+
     try {
-      await reauthenticateWithPopup(user, provider);
+      if (isGoogleUser) {
+        await reauthenticateWithPopup(user, provider);
+      }
       await deleteDoc(doc(db, "users", user.uid));
       await deleteUser(user);
       location.href = "auth.html";
     } catch (err) {
-      alert("Could not delete account: " + err.message);
+      if (err?.code === "auth/requires-recent-login") {
+        alert("For security, please log out, sign back in, and then try deleting your account again.");
+      } else {
+        alert("Could not delete account: " + (err?.message || "Unknown error"));
+      }
     }
   });
 }
@@ -259,11 +267,8 @@ if (logoutBtn) {
   });
 }
 
-// Visibility change cleanup
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) {
-    stopSync();
-  } else if (currentUid) {
-    startSync(currentUid);
+  if (!document.hidden && currentUid) {
+    loadUserStats(currentUid);
   }
 });
