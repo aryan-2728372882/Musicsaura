@@ -2243,18 +2243,18 @@ function bindDeckEvents(deck) {
         return; // Play to the very end of last song if repeat is off and no section advancer
       }
 
-      // Constrain crossfade: max 12s and max 10% of track length, strictly requiring at least 85% elapsed
-      const fadeSec = crossfadeSeconds > 0 ? Math.min(crossfadeSeconds, Math.floor(dur * 0.10), 12) : 0;
+      // Honor user's full crossfade slider (up to 20s), safely capped at 35% of very short tracks
+      const fadeSec = crossfadeSeconds > 0 ? Math.min(crossfadeSeconds, Math.floor(dur * 0.35), 20) : 0;
       const remaining = dur - cur;
       const songKey = currentSong?.id || currentSong?.link;
 
       // Pre-warm standby audio buffer near end of track without competing with active playback
-      if (remaining <= Math.max(fadeSec + 8, 15) && standbyDeck.preload !== "auto") {
+      if (remaining <= Math.max(fadeSec + 10, 20) && standbyDeck.preload !== "auto") {
         standbyDeck.preload = "auto";
       }
 
       // ── APPLE MUSIC EQUAL-POWER CROSSFADE TRIGGER ──
-      if (fadeSec >= 1.0 && remaining <= fadeSec && cur >= (dur * 0.85) && remaining > 0.05) {
+      if (fadeSec >= 1.0 && remaining <= fadeSec && cur >= (dur * 0.5) && remaining > 0.05) {
         if (transitionTriggeredForSongId !== songKey) {
           transitionTriggeredForSongId = songKey;
           triggerDeckTransition(fadeSec);

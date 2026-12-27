@@ -11,7 +11,7 @@
 
   if (!("serviceWorker" in navigator) || !isSecureContext) return;
 
-  const SW_URL = "/service-worker.js?build=115";
+  const SW_URL = "/service-worker.js?build=116";
   const bootTime = Date.now();
   const hadControllerAtBoot = !!navigator.serviceWorker.controller;
   let refreshing = false;
