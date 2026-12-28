@@ -65,14 +65,25 @@ let deckB = createAudioElement(isTV ? "none" : "auto");
 
 const corsBypassedUrls = new Set();
 
-// Resilient CORS Audio Loader: Sets crossOrigin="anonymous" for Web Audio Equalizer & Volume Booster,
-// while skipping crossOrigin for local/blob URLs, CORS-failed URLs, and Smart TVs to prevent 206 stalls & silence.
+function isSlowNetwork() {
+  try {
+    const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+    if (!conn) return false;
+    if (conn.saveData) return true;
+    if (conn.effectiveType === "slow-2g" || conn.effectiveType === "2g" || conn.effectiveType === "3g") return true;
+    if (typeof conn.downlink === "number" && conn.downlink > 0 && conn.downlink < 1.5) return true;
+  } catch {}
+  return false;
+}
+
+// Resilient CORS Audio Loader: Sets crossOrigin="anonymous" ONLY when Web Audio EQ/Boost DSP is active,
+// skipping it for local/blob URLs, CORS-failed URLs, Smart TVs, and flat playback for instant startup.
 function prepareDeckSource(deck, src) {
   if (!src) return;
   const isLocalOrBlob = src.startsWith("blob:") || src.startsWith("data:") || src.startsWith(location.origin);
-  const skipCors = isLocalOrBlob || isTV || corsBypassedUrls.has(src);
-  deck._corsDisabled = skipCors && !isLocalOrBlob;
-  if (skipCors) {
+  const needCors = !isLocalOrBlob && !isTV && !corsBypassedUrls.has(src) && (isDspActive() || !!deck._hasMediaSource);
+  deck._corsDisabled = !needCors && !isLocalOrBlob;
+  if (!needCors) {
     if (deck.hasAttribute("crossOrigin") || deck.crossOrigin) {
       deck.removeAttribute("crossOrigin");
       deck.crossOrigin = null;
@@ -1150,7 +1161,8 @@ async function armStandbyDeck() {
     prepareDeckSource(standbyDeck, resolvedUrl);
     standbyDeck.playbackRate = playbackRate;
     standbyDeck.volume = 0;
-    standbyDeck.preload = isTV ? "none" : "auto";
+    // Never steal active song bandwidth on slow connections with eager full-file preload
+    standbyDeck.preload = (isTV || isSlowNetwork()) ? "metadata" : "auto";
     standbyDeck.load();
   }
   try { standbyDeck.currentTime = 0; } catch {}
@@ -2230,8 +2242,13 @@ function bindDeckEvents(deck) {
     const dur = deck.duration;
     const cur = deck.currentTime;
 
-    // Arm standby deck early when song is playing steadily and approaching the transition zone
-    if (Number.isFinite(dur) && cur > 3 && (dur - cur <= 35) && (!standbySong || !standbyDeck.src || standbyDeck.src.startsWith("data:"))) {
+    // Arm standby deck ONLY after active song has a healthy buffer (or approaching transition zone)
+    // so 100% of startup bandwidth goes to the currently playing track on slow connections.
+    const activeAhead = getBufferedAhead(deck);
+    const readyToPreloadNext =
+      (Number.isFinite(dur) && cur > 3 && dur - cur <= (isSlowNetwork() ? 22 : 45)) ||
+      (!isSlowNetwork() && activeAhead >= 20);
+    if (readyToPreloadNext && (!standbySong || !standbyDeck.src || standbyDeck.src.startsWith("data:"))) {
       armStandbyDeck();
     }
 
@@ -2671,10 +2688,14 @@ export const player = {
 
     // Standby deck will arm lazily 35s before song ends (in timeupdate), saving 100% bandwidth for active song
 
-    // CRITICAL: Guarantee activeDeck starts at 0:00 (prevents jumping to middle of track from previous song)
-    try { activeDeck.currentTime = 0; } catch {}
-    activeDeck.addEventListener("loadedmetadata", () => {
+    // Only reset currentTime if not already at 0 (avoids aborting/restarting initial HTTP Range fetch on slow networks)
+    if (activeDeck.currentTime > 0.05) {
       try { activeDeck.currentTime = 0; } catch {}
+    }
+    activeDeck.addEventListener("loadedmetadata", () => {
+      if (activeDeck.currentTime > 0.5) {
+        try { activeDeck.currentTime = 0; } catch {}
+      }
     }, { once: true });
 
     activeDeck.playbackRate = playbackRate;
@@ -2703,13 +2724,18 @@ export const player = {
       updateUI();
     }
 
-    // Proactively arm standby deck shortly after track start when screen may later turn off
+    // Defer standby pre-arm until activeDeck has buffered ahead (saves 100% startup bandwidth on slow networks)
     if (!isTV && crossfadeSeconds !== -1) {
       setTimeout(() => {
         if (!wasInterruptedBySystem && !userPaused && currentSong && !isTransitioning) {
-          armStandbyDeck();
+          const bufferedAhead = getBufferedAhead(activeDeck);
+          const dur = activeDeck.duration;
+          const cur = activeDeck.currentTime || 0;
+          if (!isSlowNetwork() && (bufferedAhead >= 15 || (Number.isFinite(dur) && dur - cur <= 40))) {
+            armStandbyDeck();
+          }
         }
-      }, 1500);
+      }, isSlowNetwork() ? 12000 : 4000);
     }
 
     updateMediaSession(song);

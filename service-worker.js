@@ -1,5 +1,5 @@
 // service-worker.js — MusicsAura 3.0 Offline-First PWA Engine
-const APP_SHELL_CACHE = "musicsaura-shell-v117";
+const APP_SHELL_CACHE = "musicsaura-shell-v118";
 const OFFLINE_PWA_STORAGE = "musicsaura-pwa-storage-v2";
 const ALLOWED_GENRES = ["hindi", "punjabi", "vibe", "haryanvi", "rap", "bhojpuri"];
 
@@ -217,12 +217,16 @@ self.addEventListener("fetch", (event) => {
       return;
     }
 
+    // Online Fast-Path: Let Chrome's native C++ HTTP stack stream Range requests with 0ms SW proxy overhead
+    if (navigator.onLine) {
+      return;
+    }
+
     event.respondWith(
       (async () => {
-        // Always serve explicitly saved offline tracks immediately (immune to lie-fi)
         try {
           const cached = await matchOfflineAudio(request, url);
-          if (cached && (!navigator.onLine || cached.headers.get("X-Offline-Saved") === "1")) {
+          if (cached) {
             const range = request.headers.get("range");
             if (range) {
               return await handleAudioRangeRequest(cached.clone(), range);
@@ -242,18 +246,6 @@ self.addEventListener("fetch", (event) => {
             });
           }
         } catch {}
-
-        try {
-          return await fetch(request);
-        } catch {
-          try {
-            const fallback = await matchOfflineAudio(request, url);
-            if (fallback) {
-              const range = request.headers.get("range");
-              return range ? await handleAudioRangeRequest(fallback.clone(), range) : fallback.clone();
-            }
-          } catch {}
-        }
 
         return new Response(null, {
           status: 404,
