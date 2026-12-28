@@ -1,0 +1,10 @@
+graphify-out/
+.git/
+node_modules/
+android/
+www/
+*.apk
+server.js
+firestore.rules
+REBUILD.md
+force-commit.txt

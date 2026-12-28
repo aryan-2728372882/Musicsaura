@@ -957,6 +957,14 @@ async function fetchAndRevalidateCatalogue(genre) {
   if (!file) return [];
   try {
     const controller = new AbortController();
+    const cacheKey = `musicsaura_json_cache_${genre}`;
+    const cacheTimeKey = `musicsaura_json_cache_time_${genre}`;
+    const lastFetched = parseInt(localStorage.getItem(cacheTimeKey) || "0", 10);
+    // Skip re-fetching JSON catalogue from Vercel if refreshed within 6 hours (slashes bandwidth)
+    if (rawJsonSongs[genre] && rawJsonSongs[genre].length > 0 && Date.now() - lastFetched < 6 * 60 * 60 * 1000) {
+      return rawJsonSongs[genre];
+    }
+
     const timeout = setTimeout(() => controller.abort(), 1800);
     const res = await fetch(file, { signal: controller.signal });
     clearTimeout(timeout);
@@ -964,11 +972,14 @@ async function fetchAndRevalidateCatalogue(genre) {
       const data = await res.json();
       if (Array.isArray(data) && data.length > 0) {
         const cleanData = data.filter((s) => s && !isDeletedSong(s));
-        const oldCached = localStorage.getItem(`musicsaura_json_cache_${genre}`);
+        const oldCached = localStorage.getItem(cacheKey);
         const newStr = JSON.stringify(cleanData);
+        try {
+          localStorage.setItem(cacheTimeKey, Date.now().toString());
+        } catch {}
         if (oldCached !== newStr) {
           try {
-            localStorage.setItem(`musicsaura_json_cache_${genre}`, newStr);
+            localStorage.setItem(cacheKey, newStr);
           } catch {}
           rawJsonSongs[genre] = cleanData
             .map((s, i) => normalizeSong(s, genre, `json_${genre}_${i}`))

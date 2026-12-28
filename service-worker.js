@@ -1,16 +1,12 @@
 // service-worker.js — MusicsAura 3.0 Offline-First PWA Engine
-const APP_SHELL_CACHE = "musicsaura-shell-v119";
+const APP_SHELL_CACHE = "musicsaura-shell-v120";
 const OFFLINE_PWA_STORAGE = "musicsaura-pwa-storage-v2";
 const ALLOWED_GENRES = ["hindi", "punjabi", "vibe", "haryanvi", "rap", "bhojpuri"];
 
+// Only precache core listener shell; secondary pages (admin/upload/auth/user) cache lazily on visit
 const PRECACHE_ASSETS = [
   "/",
   "/index.html",
-  "/upload.html",
-  "/auth.html",
-  "/user-dashboard.html",
-  "/admin-dashboard.html",
-  "/404.html",
   "/styles/styles.css",
   "/assets/fonts/material-icons.ttf",
   "/scripts/app.js",
@@ -21,10 +17,6 @@ const PRECACHE_ASSETS = [
   "/scripts/firebase/firebase-auth.js",
   "/scripts/firebase/firebase-firestore.js",
   "/scripts/sw-manager.js",
-  "/scripts/upload.js",
-  "/scripts/admin.js",
-  "/scripts/user.js",
-  "/scripts/github-sync.js",
   "/manifest.json",
   "/assets/logo.png",
   "/assets/favicon.ico",
@@ -35,6 +27,26 @@ const PRECACHE_ASSETS = [
   "/jsons/bhojpuri.json",
   "/jsons/vibe.json"
 ];
+
+const IMMUTABLE_PATHS = [
+  "/assets/",
+  "/scripts/firebase/"
+];
+
+function isImmutableAsset(pathname) {
+  return IMMUTABLE_PATHS.some((p) => pathname.startsWith(p));
+}
+
+function isCacheFresh(res, maxAgeMs) {
+  try {
+    const dateHdr = res.headers.get("Date");
+    if (!dateHdr) return false;
+    const age = Date.now() - Date.parse(dateHdr);
+    return Number.isFinite(age) && age >= 0 && age < maxAgeMs;
+  } catch {
+    return false;
+  }
+}
 
 function isValidAssetResponse(pathname, res) {
   if (!res || res.status !== 200) return false;
@@ -66,7 +78,7 @@ async function copyAssetFromPreviousShellCache(targetCache, assetPath) {
   return false;
 }
 
-// ─── INSTALL: PRE-CACHE APP SHELL WITH VALIDATION & CACHE RESCUE ──
+// ─── INSTALL: PRE-CACHE APP SHELL (REUSE IMMUTABLE ASSETS, ZERO WASTED BANDWIDTH) ──
 self.addEventListener("install", (event) => {
   self.skipWaiting();
   event.waitUntil(
@@ -74,8 +86,13 @@ self.addEventListener("install", (event) => {
       await Promise.allSettled(
         PRECACHE_ASSETS.map(async (asset) => {
           const fullUrl = new URL(asset, self.location.origin).href;
+          // Reuse immutable fonts/icons/Firebase vendor SDKs from previous shell cache (saves ~980 KB per SW bump!)
+          if (isImmutableAsset(asset)) {
+            const reused = await copyAssetFromPreviousShellCache(cache, asset);
+            if (reused) return;
+          }
           try {
-            const res = await fetch(new Request(asset, { cache: "reload" }));
+            const res = await fetch(new Request(asset, { cache: "default" }));
             if (isValidAssetResponse(asset, res)) {
               await cache.put(asset, res.clone());
               await cache.put(fullUrl, res);
@@ -391,7 +408,7 @@ self.addEventListener("fetch", (event) => {
         ]);
 
         if (cached) {
-          if (navigator.onLine) {
+          if (navigator.onLine && !isCacheFresh(cached, 5 * 60 * 1000)) {
             event.waitUntil(
               fetch(request)
                 .then((res) => {
@@ -433,7 +450,7 @@ self.addEventListener("fetch", (event) => {
         ]);
 
         if (cached && isValidAssetResponse(url.pathname, cached)) {
-          if (navigator.onLine) {
+          if (navigator.onLine && !isCacheFresh(cached, 60 * 60 * 1000)) {
             event.waitUntil(
               fetch(request)
                 .then((res) => {
@@ -497,7 +514,7 @@ self.addEventListener("fetch", (event) => {
         ]);
 
         if (cached && isValidAssetResponse(url.pathname, cached)) {
-          if (navigator.onLine) {
+          if (navigator.onLine && !isCacheFresh(cached, 60 * 60 * 1000)) {
             event.waitUntil(
               fetch(request)
                 .then((res) => {
@@ -559,7 +576,8 @@ self.addEventListener("fetch", (event) => {
       ]);
 
       if (cached) {
-        if (navigator.onLine) {
+        const maxAge = isImmutableAsset(url.pathname) ? 30 * 24 * 60 * 60 * 1000 : 60 * 60 * 1000;
+        if (navigator.onLine && !isCacheFresh(cached, maxAge)) {
           event.waitUntil(
             fetch(request)
               .then((res) => {
