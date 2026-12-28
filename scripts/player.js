@@ -1379,96 +1379,101 @@ async function triggerDeckTransition(fadeSec = 0, forcedNextSong = null, forcedN
   }
 
   const durationSec = Math.max(0, fadeSec);
-  // Skip throttled setInterval crossfade animation when screen is off / tab hidden (Android Doze):
-  // perform an immediate unbroken gapless handoff so background audio never stalls mid-transition.
-  const isCrossfade = !document.hidden && !isAppHidden && durationSec >= 0.8 && !outgoingDeck.paused;
+  // Always perform the crossfade when requested & outgoing is playing — NEVER slam-cut
+  // a song 20s early just because the screen is off / tab is backgrounded.
+  const isCrossfade = durationSec >= 0.8 && !outgoingDeck.paused;
 
   // Initial volume setup:
   // If crossfading: incoming begins at 0 volume and smoothly blends in
   // If gapless (0s): incoming begins immediately at full masterVolume
+  incomingDeck.muted = false;
   incomingDeck.volume = isCrossfade ? 0 : masterVolume;
 
   // Start incoming deck playback immediately in background
+  let incomingPlayFailed = false;
   try {
     try { incomingDeck.currentTime = 0; } catch {}
     const playPromise = incomingDeck.play();
     if (playPromise !== undefined) {
-      playPromise.catch(() => {});
+      playPromise.catch(() => { incomingPlayFailed = true; });
     }
-  } catch {}
+  } catch {
+    incomingPlayFailed = true;
+  }
 
   if (thisSession !== transitionSessionId || wasInterruptedBySystem || userPaused) return;
 
-  // Apple Music Equal-Power Crossfade Animation
-  if (isCrossfade) {
-    // Wait until incomingDeck has actually buffered audio frames (or max 280ms) before fading out outgoingDeck
+  // Smooth DJ Equal-Power Crossfade Animation
+  if (isCrossfade && !incomingPlayFailed) {
+    // Keep outgoingDeck at full 100% volume until incomingDeck actually has playable audio frames (up to 3000ms)
     await new Promise((readyResolve) => {
-      if (incomingDeck.readyState >= 2 && !incomingDeck.paused && incomingDeck.currentTime > 0) {
+      if (incomingDeck.readyState >= 2 && !incomingDeck.paused) {
         readyResolve();
         return;
       }
       let resolved = false;
-      const onPlaying = () => {
+      const done = () => {
         if (!resolved) {
           resolved = true;
-          incomingDeck.removeEventListener("playing", onPlaying);
+          clearTimeout(readyTimeout);
+          incomingDeck.removeEventListener("playing", done);
+          incomingDeck.removeEventListener("canplay", done);
           readyResolve();
         }
       };
-      incomingDeck.addEventListener("playing", onPlaying, { once: true });
-      setTimeout(() => {
-        if (!resolved) {
-          resolved = true;
-          incomingDeck.removeEventListener("playing", onPlaying);
-          readyResolve();
-        }
-      }, 280);
+      const readyTimeout = setTimeout(done, 3000);
+      incomingDeck.addEventListener("playing", done, { once: true });
+      incomingDeck.addEventListener("canplay", done, { once: true });
     });
 
-    if (thisSession !== transitionSessionId || !isTransitioning) return;
+    if (thisSession !== transitionSessionId || !isTransitioning || wasInterruptedBySystem || userPaused) return;
 
+    // Fit fade cleanly inside remaining outgoing duration so the mix ends softly right at the track end
+    const outDur = outgoingDeck.duration;
+    const outCur = outgoingDeck.currentTime;
+    const remainingMs = (Number.isFinite(outDur) && outDur > 0)
+      ? Math.max(800, (outDur - outCur - 0.15) * 1000)
+      : durationSec * 1000;
+    const fadeDurationMs = Math.min(durationSec * 1000, remainingMs);
     const startTime = performance.now();
-    const fadeDurationMs = durationSec * 1000;
     let switchedMetaAtMidpoint = false;
 
     await new Promise((resolve) => {
       let resolved = false;
-      const doResolve = () => {
+      const cleanupAndResolve = () => {
         if (!resolved) {
           resolved = true;
           if (crossfadeTimer) {
             clearInterval(crossfadeTimer);
             crossfadeTimer = null;
           }
+          clearTimeout(watchdog);
+          outgoingDeck.removeEventListener("timeupdate", stepFade);
           resolve();
         }
       };
 
-      transitionPromiseResolver = doResolve;
+      transitionPromiseResolver = cleanupAndResolve;
 
-      const watchdog = setTimeout(() => {
-        doResolve();
-      }, fadeDurationMs + 800);
-
-      crossfadeTimer = setInterval(() => {
-        if (thisSession !== transitionSessionId || !isTransitioning) {
-          clearTimeout(watchdog);
-          doResolve();
+      const stepFade = () => {
+        if (thisSession !== transitionSessionId || !isTransitioning || wasInterruptedBySystem || userPaused) {
+          cleanupAndResolve();
           return;
         }
 
         const elapsed = performance.now() - startTime;
         const progress = clamp(elapsed / fadeDurationMs, 0, 1);
 
-        // Apple Music Equal-Power Sine/Cosine Curve:
-        // Constant acoustic energy: cos²(p*π/2) + sin²(p*π/2) = 1
-        const outFactor = Math.cos(progress * 0.5 * Math.PI);
-        const inFactor  = Math.sin(progress * 0.5 * Math.PI);
+        // Soothing DJ Equal-Power S-Curve:
+        // Smoothstep eases intro/outro gently; cos² + sin² = 1 preserves constant acoustic energy
+        const eased = progress * progress * (3 - 2 * progress);
+        const outFactor = Math.cos(eased * 0.5 * Math.PI);
+        const inFactor  = Math.sin(eased * 0.5 * Math.PI);
 
         outgoingDeck.volume = clamp(outFactor * masterVolume, 0, 1);
         incomingDeck.volume = clamp(inFactor * masterVolume, 0, 1);
 
-        // Switch lockscreen/UI metadata at 50% crossover
+        // Switch lockscreen/UI metadata smoothly at 50% crossover
         if (progress >= 0.5 && !switchedMetaAtMidpoint) {
           switchedMetaAtMidpoint = true;
           currentSong = targetSong;
@@ -1483,11 +1488,16 @@ async function triggerDeckTransition(fadeSec = 0, forcedNextSong = null, forcedN
           updateUI();
         }
 
-        if (progress >= 1) {
-          clearTimeout(watchdog);
-          doResolve();
+        if (progress >= 1 || outgoingDeck.ended) {
+          cleanupAndResolve();
         }
-      }, 20);
+      };
+
+      const watchdog = setTimeout(cleanupAndResolve, fadeDurationMs + 1200);
+      // Drive volume smoothly with both 40ms timer (foreground) and timeupdate (screen-off background fallback)
+      outgoingDeck.addEventListener("timeupdate", stepFade);
+      crossfadeTimer = setInterval(stepFade, 40);
+      stepFade();
     });
   }
 
@@ -3183,9 +3193,7 @@ function scheduleOneShotWakeResume(delayMs = 350) {
 document.addEventListener("visibilitychange", () => {
   isAppHidden = document.hidden;
   if (document.hidden) {
-    if (isTransitioning) {
-      finalizeTransitionImmediately();
-    }
+    // Do NOT slam-cut an active crossfade when locking screen; let timeupdate + timer finish smoothly
     if (!activeDeck.paused && "mediaSession" in navigator) {
       if (currentSong) updateMediaSession(currentSong);
       navigator.mediaSession.playbackState = "playing";
