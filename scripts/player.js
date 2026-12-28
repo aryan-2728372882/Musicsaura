@@ -1417,37 +1417,55 @@ async function triggerDeckTransition(fadeSec = 0, forcedNextSong = null, forcedN
 
   // Smooth DJ Equal-Power Crossfade Animation
   if (isCrossfade && !incomingPlayFailed) {
-    // Keep outgoingDeck at full 100% volume until incomingDeck actually has playable audio frames (up to 3000ms)
-    await new Promise((readyResolve) => {
-      if (incomingDeck.readyState >= 2 && !incomingDeck.paused) {
-        readyResolve();
+    // Keep outgoingDeck at full 100% volume until incomingDeck actually starts playing decoded audio (up to 5000ms)
+    const incomingReady = await new Promise((readyResolve) => {
+      if (incomingDeck.readyState >= 2 && !incomingDeck.paused && !incomingPlayFailed) {
+        readyResolve(true);
         return;
       }
       let resolved = false;
-      const done = () => {
+      const done = (ok) => {
         if (!resolved) {
           resolved = true;
           clearTimeout(readyTimeout);
-          incomingDeck.removeEventListener("playing", done);
-          incomingDeck.removeEventListener("canplay", done);
-          readyResolve();
+          incomingDeck.removeEventListener("playing", onPlay);
+          incomingDeck.removeEventListener("canplay", onCanPlay);
+          incomingDeck.removeEventListener("error", onErr);
+          readyResolve(ok);
         }
       };
-      const readyTimeout = setTimeout(done, 3000);
-      incomingDeck.addEventListener("playing", done, { once: true });
-      incomingDeck.addEventListener("canplay", done, { once: true });
+      const onPlay = () => done(!incomingPlayFailed);
+      const onCanPlay = () => done(!incomingPlayFailed && !incomingDeck.paused);
+      const onErr = () => done(false);
+      const readyTimeout = setTimeout(() => {
+        done(!incomingPlayFailed && incomingDeck.readyState >= 2 && !incomingDeck.paused);
+      }, 5000);
+      incomingDeck.addEventListener("playing", onPlay, { once: true });
+      incomingDeck.addEventListener("canplay", onCanPlay, { once: true });
+      incomingDeck.addEventListener("error", onErr, { once: true });
     });
 
     if (thisSession !== transitionSessionId || !isTransitioning || wasInterruptedBySystem || userPaused) return;
 
-    // Fit fade cleanly inside remaining outgoing duration so the mix ends softly right at the track end
+    // If incoming track failed to start in time, keep outgoing playing cleanly at full volume
+    // until natural track end rather than fading out into silence.
+    if (!incomingReady || incomingPlayFailed) {
+      outgoingDeck.volume = masterVolume;
+      isTransitioning = false;
+      advancingTrack = false;
+      transitionTriggeredForSongId = null;
+      return;
+    }
+
+    // Fit fade cleanly inside remaining outgoing duration so the mix finishes smoothly at track end
     const outDur = outgoingDeck.duration;
     const outCur = outgoingDeck.currentTime;
     const remainingMs = (Number.isFinite(outDur) && outDur > 0)
       ? Math.max(800, (outDur - outCur - 0.15) * 1000)
       : durationSec * 1000;
     const fadeDurationMs = Math.min(durationSec * 1000, remainingMs);
-    const startTime = performance.now();
+    let fadeElapsedMs = 0;
+    let lastTickAt = performance.now();
     let switchedMetaAtMidpoint = false;
 
     await new Promise((resolve) => {
@@ -1473,14 +1491,21 @@ async function triggerDeckTransition(fadeSec = 0, forcedNextSong = null, forcedN
           return;
         }
 
-        const elapsed = performance.now() - startTime;
-        const progress = clamp(elapsed / fadeDurationMs, 0, 1);
+        const now = performance.now();
+        const dt = Math.max(0, now - lastTickAt);
+        lastTickAt = now;
 
-        // Soothing DJ Equal-Power S-Curve:
-        // Smoothstep eases intro/outro gently; cos² + sin² = 1 preserves constant acoustic energy
-        const eased = progress * progress * (3 - 2 * progress);
-        const outFactor = Math.cos(eased * 0.5 * Math.PI);
-        const inFactor  = Math.sin(eased * 0.5 * Math.PI);
+        // If incomingDeck temporarily stalls mid-blend, hold fade instead of dropping outgoing into silence
+        if (incomingDeck.readyState >= 2 && !incomingDeck.paused) {
+          fadeElapsedMs += dt;
+        }
+
+        const progress = clamp(fadeElapsedMs / fadeDurationMs, 0, 1);
+
+        // True DJ Equal-Power Crossfade Curve (NO double-easing smoothstep that hides the first/last 5s):
+        // cos²(p*π/2) + sin²(p*π/2) = 1 keeps constant energy and audible two-track blending from start to end
+        const outFactor = Math.cos(progress * 0.5 * Math.PI);
+        const inFactor  = Math.sin(progress * 0.5 * Math.PI);
 
         outgoingDeck.volume = clamp(outFactor * masterVolume, 0, 1);
         incomingDeck.volume = clamp(inFactor * masterVolume, 0, 1);
@@ -1505,8 +1530,7 @@ async function triggerDeckTransition(fadeSec = 0, forcedNextSong = null, forcedN
         }
       };
 
-      const watchdog = setTimeout(cleanupAndResolve, fadeDurationMs + 1200);
-      // Drive volume smoothly with both 40ms timer (foreground) and timeupdate (screen-off background fallback)
+      const watchdog = setTimeout(cleanupAndResolve, fadeDurationMs + 6000);
       outgoingDeck.addEventListener("timeupdate", stepFade);
       crossfadeTimer = setInterval(stepFade, 40);
       stepFade();
