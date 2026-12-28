@@ -504,8 +504,10 @@ async function unlockBothDecks() {
   if (isTV || wasInterruptedBySystem) return;
   if (!bothDecksUnlocked) {
     bothDecksUnlocked = true;
-    primeIdleDeckWithSilentWav(deckA);
-    primeIdleDeckWithSilentWav(deckB);
+    // ONLY prime the idle standbyDeck — never hijack/mute activeDeck while user taps a song card!
+    if (standbyDeck && standbyDeck !== activeDeck) {
+      primeIdleDeckWithSilentWav(standbyDeck);
+    }
   }
   if (isDspActive()) {
     await unlockAudioContext();
@@ -2723,6 +2725,7 @@ export const player = {
     }, { once: true });
 
     activeDeck.playbackRate = playbackRate;
+    activeDeck.muted = false;
     activeDeck.volume = masterVolume;
 
     try {
@@ -2731,20 +2734,24 @@ export const player = {
       if (playPromise !== undefined) {
         playPromise.then(() => {
           isStartingPlayback = false;
+          isBuffering = false;
           if (activeDeck.currentTime > 1.5) {
             try { activeDeck.currentTime = 0; } catch {}
           }
+          updateUI();
         }).catch((err) => {
           isStartingPlayback = false;
           // Expected browser behavior: play request was superseded by pause or track switch
           if (err && err.name === "AbortError") {
             return;
           }
+          isBuffering = false;
           updateUI();
         });
       }
     } catch {
       isStartingPlayback = false;
+      isBuffering = false;
       updateUI();
     }
 
@@ -2797,6 +2804,8 @@ export const player = {
     wasInterruptedBySystem = false;
     needsSinkResetAfterCall = false;
     routeChangedDuringInterruption = false;
+    activeDeck.muted = false;
+    activeDeck.volume = masterVolume;
     lastResumeTimestamp = Date.now();
 
     // If audio element has no source or encountered an error, recover pipeline before playing
