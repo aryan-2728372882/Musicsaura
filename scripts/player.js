@@ -669,6 +669,10 @@ async function flushStatsToFirebase(forceImmediate = false) {
   if (!currentSong || accumulatedPlaySec < STATS_MIN_PLAY_SECONDS || hasRecordedStat) return;
 
   hasRecordedStat = true;
+  // Auto-cache played track in background so every replay/previous/shuffle starts in 0ms
+  if (currentSong && !isSlowNetwork() && navigator.onLine && !activeDeck?.src?.startsWith("blob:")) {
+    prefetchFullTrackToCache(currentSong).catch(() => {});
+  }
   const minutes = Math.max(0.5, Math.round((accumulatedPlaySec / 60) * 2) / 2);
   pendingSongsCount += 1;
   pendingMinutesCount += minutes;
@@ -750,9 +754,34 @@ function getBufferedAhead(deck) {
 }
 
 function startCushionBuffering(deck) {
-  if (userPaused || wasInterruptedBySystem || !currentSong || isStartingPlayback) return;
+  if (userPaused || wasInterruptedBySystem || !currentSong || isStartingPlayback || isCushionBuffering) return;
+  if (!deck || deck !== activeDeck) return;
   isBuffering = true;
   updateUI();
+
+  // Only build a buffer cushion on genuine network starvation (< 1.0s buffered ahead)
+  if (getBufferedAhead(deck) >= 1.0) return;
+
+  isCushionBuffering = true;
+  const startedAt = Date.now();
+  const targetSongRef = currentSong;
+
+  clearInterval(cushionCheckInterval);
+  cushionCheckInterval = setInterval(() => {
+    if (userPaused || wasInterruptedBySystem || !currentSong || currentSong !== targetSongRef || deck !== activeDeck) {
+      stopCushionBuffering();
+      return;
+    }
+    const ahead = getBufferedAhead(deck);
+    const waitedMs = Date.now() - startedAt;
+    if (ahead >= 3.0 || waitedMs >= 7000 || deck.ended) {
+      stopCushionBuffering();
+      updateUI();
+      if (!userPaused && !wasInterruptedBySystem && deck.paused && !deck.ended) {
+        deck.play().catch(() => {});
+      }
+    }
+  }, 350);
 }
 
 function stopCushionBuffering() {
