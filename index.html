@@ -142,6 +142,10 @@
                 <span class="material-icons" style="font-size:1rem;color:var(--cyan)">equalizer</span>
                 <span>EQ Studio</span>
               </button>
+              <a class="genre-pill" id="download-apk-btn" href="https://drive.google.com/YOUR_APK_FILE_LINK_HERE" target="_blank" rel="noopener noreferrer" style="text-decoration:none">
+                <span class="material-icons" style="font-size:1rem;color:#34d399">android</span>
+                <span>Get APK</span>
+              </a>
             </div>
           </div>
           <div class="hero-artwork-wrap">
@@ -510,6 +514,30 @@
 
   <div id="toast" class="toast"></div>
 
+  <script>
+    (function () {
+      // Paste your public Google Drive APK link below (Share -> Anyone with the link -> Viewer)
+      const APK_GDRIVE_URL = "https://drive.google.com/YOUR_APK_FILE_LINK_HERE";
+      const btn = document.getElementById("download-apk-btn");
+      if (!btn) return;
+      if (window.MusicsAuraNative) {
+        btn.style.display = "none";
+        return;
+      }
+      btn.href = APK_GDRIVE_URL;
+      btn.addEventListener("click", function (e) {
+        if (!APK_GDRIVE_URL || APK_GDRIVE_URL.includes("YOUR_APK_FILE_LINK_HERE")) {
+          e.preventDefault();
+          const toast = document.getElementById("toast");
+          if (toast) {
+            toast.textContent = "APK link coming soon!";
+            toast.classList.add("show");
+            setTimeout(() => toast.classList.remove("show"), 2500);
+          }
+        }
+      });
+    })();
+  </script>
   <!-- SCRIPTS -->
   <script src="scripts/sw-manager.js?v=20261231-2110" defer></script>
   <script type="module" src="scripts/player.js?v=20261231-2110"></script>
