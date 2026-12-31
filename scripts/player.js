@@ -605,7 +605,7 @@ function safeSetMediaAction(action, handler) {
 }
 
 function registerMediaSessionActions() {
-  if (!("mediaSession" in navigator)) return;
+  if (isNativeApp || !("mediaSession" in navigator)) return;
 
   safeSetMediaAction("play", () => {
     if (wasInterruptedBySystem || needsSinkResetAfterCall || routeChangedDuringInterruption) {
@@ -641,7 +641,7 @@ function initMediaSession() {
 }
 
 function updateMediaSession(song) {
-  if (!("mediaSession" in navigator) || !song) return;
+  if (isNativeApp || !("mediaSession" in navigator) || !song) return;
 
   registerMediaSessionActions();
 
@@ -670,7 +670,7 @@ function updateMediaSession(song) {
 }
 
 function updatePositionState(force = false) {
-  if (!("mediaSession" in navigator) || !("setPositionState" in navigator.mediaSession)) return;
+  if (isNativeApp || !("mediaSession" in navigator) || !("setPositionState" in navigator.mediaSession)) return;
   const now = Date.now();
   if (!force && now - lastPositionStateSyncAt < 5000) return;
 
