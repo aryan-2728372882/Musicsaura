@@ -164,14 +164,61 @@ export function getOfflineSongs() {
   }
 }
 
+const nativeOfflineBridge = (typeof window !== "undefined" && window.MusicsAuraNative && typeof window.MusicsAuraNative.downloadTrack === "function")
+  ? window.MusicsAuraNative
+  : null;
+const nativeDownloadSongs = new Map();
+
 export function isSongOffline(song) {
   if (!song) return false;
-  const list = getOfflineSongs();
   const id = song.id || song.link;
+  if (nativeOfflineBridge && id) {
+    try {
+      return !!nativeOfflineBridge.isTrackDownloaded(id);
+    } catch {}
+  }
+  const list = getOfflineSongs();
   const rawTarget = song.link ? song.link.split("?")[0] : "";
   return list.some((s) => {
     return (s.id || s.link) === id || (rawTarget && s.link && s.link.split("?")[0] === rawTarget);
   });
+}
+
+if (typeof window !== "undefined" && nativeOfflineBridge) {
+  window.__onNativeDownloadState = (trackId, status, errMsg) => {
+    const song = nativeDownloadSongs.get(trackId) || getOfflineSongs().find((s) => (s.id || s.link) === trackId);
+    if (status === "downloading") {
+      if (song) updateOfflineIcons(song, "downloading");
+      return;
+    }
+
+    activeDownloads.delete(trackId);
+    activeDownloadTimestamps.delete(trackId);
+    nativeDownloadSongs.delete(trackId);
+
+    if (status === "done") {
+      if (song) {
+        const freshList = getOfflineSongs();
+        const existingIdx = freshList.findIndex((s) => (s.id || s.link) === trackId);
+        if (existingIdx >= 0) {
+          freshList[existingIdx] = song;
+        } else {
+          freshList.unshift(song);
+        }
+        localStorage.setItem(OFFLINE_STORAGE_KEY, JSON.stringify(freshList));
+        updateOfflineIcons(song, "downloaded");
+        if (isOfflineFilterActive()) renderGenre(activeGenre);
+        player.showToast(`Saved "${song.title}" in secure offline vault!`);
+      }
+      updateDownloadBadge();
+    } else {
+      if (song) {
+        updateOfflineIcons(song, "not-downloaded");
+        player.showToast(`Failed to download "${song.title}": ${errMsg || "network error"}`, 4000);
+      }
+    }
+    processDownloadQueue();
+  };
 }
 
 function updateDownloadBadge() {
@@ -239,6 +286,9 @@ export async function toggleOfflineStorage(song) {
   // 1. If song is already downloaded, remove it
   if (isSongOffline(song)) {
     try {
+      if (nativeOfflineBridge) {
+        try { nativeOfflineBridge.removeDownloadedTrack(songId); } catch {}
+      }
       await deleteTrackFromStorage(song);
       evictOfflineBlobCache(song);
       const currentList = getOfflineSongs().filter((s) => (s.id || s.link) !== songId);
@@ -302,6 +352,25 @@ async function processDownloadQueue() {
   const normalizedLink = normalizeUrl(song.link);
 
   updateOfflineIcons(song, "downloading");
+
+  // Native Android APK: stream & AES-256-CTR encrypt straight into private app storage
+  if (nativeOfflineBridge) {
+    nativeDownloadSongs.set(songId, song);
+    try {
+      nativeOfflineBridge.downloadTrack(songId, normalizedLink);
+    } catch {
+      nativeDownloadSongs.delete(songId);
+      activeDownloads.delete(songId);
+      activeDownloadTimestamps.delete(songId);
+      updateOfflineIcons(song, "not-downloaded");
+      player.showToast(`Could not start download for "${song.title}".`, 3500);
+      processDownloadQueue();
+    }
+    if (activeDownloads.size < MAX_CONCURRENT_DOWNLOADS && downloadQueue.length > 0) {
+      processDownloadQueue();
+    }
+    return;
+  }
 
   (async () => {
     const runController = new AbortController();

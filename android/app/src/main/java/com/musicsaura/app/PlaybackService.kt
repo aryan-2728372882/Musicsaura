@@ -61,9 +61,11 @@ class PlaybackService : MediaSessionService() {
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
             .build()
 
+        val routingFactory = OfflineVault.RoutingDataSourceFactory(this, cacheFactory)
+
         // Native ExoPlayer: true OS AudioFocus, automatic HFP <-> A2DP resume, becoming-noisy pause
         val exoPlayer = ExoPlayer.Builder(this)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(cacheFactory, extractorsFactory))
+            .setMediaSourceFactory(DefaultMediaSourceFactory(routingFactory, extractorsFactory))
             .setAudioAttributes(audioAttributes, true)
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)

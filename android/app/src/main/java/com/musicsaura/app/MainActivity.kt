@@ -45,6 +45,7 @@ import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.MoreExecutors
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
 
@@ -55,6 +56,7 @@ class MainActivity : AppCompatActivity() {
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var mediaController: MediaController? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val downloadExecutor = Executors.newFixedThreadPool(2)
 
     private val appUrl = "https://musicsaura.vercel.app/"
 
@@ -201,6 +203,11 @@ class MainActivity : AppCompatActivity() {
         controllerFuture = null
         mediaController = null
         super.onStop()
+    }
+
+    override fun onDestroy() {
+        downloadExecutor.shutdownNow()
+        super.onDestroy()
     }
 
     private fun dp(value: Int): Int {
@@ -368,9 +375,15 @@ class MainActivity : AppCompatActivity() {
             metadataBuilder.setArtworkUri(Uri.parse(thumb))
         }
 
+        val mediaUri = if (OfflineVault.hasTrack(this, id)) {
+            OfflineVault.buildOfflineUri(id)
+        } else {
+            Uri.parse(link)
+        }
+
         return MediaItem.Builder()
             .setMediaId(id)
-            .setUri(link)
+            .setUri(mediaUri)
             .setMediaMetadata(metadataBuilder.build())
             .build()
     }
@@ -514,6 +527,53 @@ class MainActivity : AppCompatActivity() {
             mainHandler.post {
                 mediaController?.shuffleModeEnabled = enabled
             }
+        }
+
+        @JavascriptInterface
+        fun downloadTrack(trackId: String, url: String) {
+            if (trackId.isBlank() || url.isBlank()) return
+            notifyDownloadState(trackId, "downloading", "")
+            downloadExecutor.execute {
+                try {
+                    OfflineVault.downloadAndEncrypt(this@MainActivity, trackId, url)
+                    notifyDownloadState(trackId, "done", "")
+                } catch (e: Exception) {
+                    notifyDownloadState(trackId, "error", e.message ?: "Download failed")
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun removeDownloadedTrack(trackId: String): Boolean {
+            return try {
+                OfflineVault.deleteTrack(this@MainActivity, trackId)
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun isTrackDownloaded(trackId: String): Boolean {
+            return OfflineVault.hasTrack(this@MainActivity, trackId)
+        }
+
+        @JavascriptInterface
+        fun getDownloadedTrackIds(): String {
+            val arr = JSONArray()
+            OfflineVault.getDownloadedIds(this@MainActivity).forEach { arr.put(it) }
+            return arr.toString()
+        }
+    }
+
+    private fun notifyDownloadState(trackId: String, status: String, errorMsg: String) {
+        val idJs = JSONObject.quote(trackId)
+        val statusJs = JSONObject.quote(status)
+        val errJs = JSONObject.quote(errorMsg)
+        mainHandler.post {
+            webView.evaluateJavascript(
+                "window.__onNativeDownloadState && window.__onNativeDownloadState($idJs, $statusJs, $errJs);",
+                null
+            )
         }
     }
 }
