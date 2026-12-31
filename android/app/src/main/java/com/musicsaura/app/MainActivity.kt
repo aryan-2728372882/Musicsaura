@@ -5,18 +5,28 @@ import android.annotation.SuppressLint
 import android.content.ComponentName
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
+import android.view.animation.AccelerateInterpolator
+import android.view.animation.OvershootInterpolator
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
@@ -39,6 +49,9 @@ import org.json.JSONObject
 class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
+    private var splashOverlay: FrameLayout? = null
+    private var splashDismissed = false
+    private var splashStartMs = 0L
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var mediaController: MediaController? = null
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -86,6 +99,8 @@ class MainActivity : AppCompatActivity() {
             )
         }
         root.addView(webView)
+        splashOverlay = createFastSplashOverlay(root)
+        root.addView(splashOverlay)
         setContentView(root)
 
         ViewCompat.setOnApplyWindowInsetsListener(root) { v, windowInsets ->
@@ -110,13 +125,23 @@ class MainActivity : AppCompatActivity() {
             userAgentString = "$userAgentString MusicsAuraNative/3.0"
         }
 
-        webView.webChromeClient = WebChromeClient()
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                super.onProgressChanged(view, newProgress)
+                if (newProgress >= 75) {
+                    dismissSplashFast()
+                }
+            }
+        }
         webView.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 pushPlayerStateToWeb()
+                dismissSplashFast()
             }
         }
+
+        mainHandler.postDelayed({ dismissSplashFast() }, 1800L)
 
         webView.addJavascriptInterface(NativeAudioBridge(), "MusicsAuraNative")
         webView.loadUrl(appUrl)
@@ -176,6 +201,142 @@ class MainActivity : AppCompatActivity() {
         controllerFuture = null
         mediaController = null
         super.onStop()
+    }
+
+    private fun dp(value: Int): Int {
+        return (value * resources.displayMetrics.density).toInt()
+    }
+
+    private fun createFastSplashOverlay(parent: FrameLayout): FrameLayout {
+        splashStartMs = SystemClock.elapsedRealtime()
+
+        val overlay = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#07070E"))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            isClickable = true
+            isFocusable = true
+        }
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            )
+        }
+
+        val logoWrap = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(152), dp(152)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+            }
+        }
+
+        val glowRing = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                colors = intArrayOf(
+                    Color.parseColor("#667C3AED"),
+                    Color.parseColor("#0007070E")
+                )
+                gradientType = GradientDrawable.RADIAL_GRADIENT
+                gradientRadius = dp(76).toFloat()
+            }
+            layoutParams = FrameLayout.LayoutParams(dp(152), dp(152), Gravity.CENTER)
+            scaleX = 0.7f
+            scaleY = 0.7f
+            alpha = 0f
+        }
+
+        val logoView = ImageView(this).apply {
+            setImageResource(R.drawable.splash_logo)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            layoutParams = FrameLayout.LayoutParams(dp(116), dp(116), Gravity.CENTER)
+            scaleX = 0.62f
+            scaleY = 0.62f
+            alpha = 0f
+        }
+
+        logoWrap.addView(glowRing)
+        logoWrap.addView(logoView)
+
+        val titleView = TextView(this).apply {
+            text = "MusicsAura"
+            setTextColor(Color.WHITE)
+            textSize = 24f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            letterSpacing = 0.04f
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(10)
+                gravity = Gravity.CENTER_HORIZONTAL
+            }
+            translationY = dp(16).toFloat()
+            alpha = 0f
+        }
+
+        container.addView(logoWrap)
+        container.addView(titleView)
+        overlay.addView(container)
+
+        // Fast-paced punchy entrance (0 -> 260ms)
+        logoView.animate()
+            .scaleX(1f)
+            .scaleY(1f)
+            .alpha(1f)
+            .setDuration(240L)
+            .setInterpolator(OvershootInterpolator(1.35f))
+            .start()
+
+        glowRing.animate()
+            .scaleX(1.18f)
+            .scaleY(1.18f)
+            .alpha(0.95f)
+            .setDuration(300L)
+            .setInterpolator(OvershootInterpolator(1.1f))
+            .start()
+
+        titleView.animate()
+            .translationY(0f)
+            .alpha(1f)
+            .setStartDelay(70L)
+            .setDuration(210L)
+            .setInterpolator(OvershootInterpolator(1.0f))
+            .start()
+
+        return overlay
+    }
+
+    private fun dismissSplashFast() {
+        if (splashDismissed) return
+        val overlay = splashOverlay ?: return
+
+        val elapsed = SystemClock.elapsedRealtime() - splashStartMs
+        val minHold = 420L
+        if (elapsed < minHold) {
+            mainHandler.postDelayed({ dismissSplashFast() }, minHold - elapsed)
+            return
+        }
+
+        splashDismissed = true
+        overlay.animate()
+            .scaleX(1.16f)
+            .scaleY(1.16f)
+            .alpha(0f)
+            .setDuration(220L)
+            .setInterpolator(AccelerateInterpolator())
+            .withEndAction {
+                (overlay.parent as? ViewGroup)?.removeView(overlay)
+                splashOverlay = null
+            }
+            .start()
     }
 
     private fun requestNotificationPermissionIfNeeded() {
