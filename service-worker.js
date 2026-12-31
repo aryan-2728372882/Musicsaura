@@ -1,5 +1,5 @@
 // service-worker.js — MusicsAura 3.0 Offline-First PWA Engine
-const APP_SHELL_CACHE = "musicsaura-shell-v124";
+const APP_SHELL_CACHE = "musicsaura-shell-v125";
 const OFFLINE_PWA_STORAGE = "musicsaura-pwa-storage-v2";
 const ALLOWED_GENRES = ["hindi", "punjabi", "vibe", "haryanvi", "rap", "bhojpuri"];
 
@@ -394,25 +394,29 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // 3. NAVIGATION REQUESTS
+  // 3. NAVIGATION REQUESTS (Never hijack secondary pages like admin/user/auth/upload with index.html)
   if (request.mode === "navigate") {
     event.respondWith(
       (async () => {
         const cache = await caches.open(APP_SHELL_CACHE);
-        const cached = await matchShellAsset(cache, [
-          request,
-          url.pathname,
-          url.pathname === "/" ? "/index.html" : null,
-          "/index.html",
-          "/"
-        ]);
+        const isHome = url.pathname === "/" || url.pathname === "/index.html";
+        const exactKeys = isHome
+          ? [request, "/index.html", "/"]
+          : [request, url.pathname];
+
+        const cached = await matchShellAsset(cache, exactKeys);
 
         if (cached) {
           if (navigator.onLine && !isCacheFresh(cached, 5 * 60 * 1000)) {
             event.waitUntil(
               fetch(request)
                 .then((res) => {
-                  if (isValidAssetResponse(url.pathname, res)) return cache.put(request, res);
+                  if (isValidAssetResponse(url.pathname, res)) {
+                    return Promise.all([
+                      cache.put(request, res.clone()),
+                      cache.put(url.pathname, res)
+                    ]);
+                  }
                 })
                 .catch(() => {})
             );
@@ -423,10 +427,20 @@ self.addEventListener("fetch", (event) => {
         try {
           const networkRes = await fetch(request);
           if (isValidAssetResponse(url.pathname, networkRes)) {
-            event.waitUntil(cache.put(request, networkRes.clone()));
+            event.waitUntil(
+              Promise.all([
+                cache.put(request, networkRes.clone()),
+                cache.put(url.pathname, networkRes.clone())
+              ])
+            );
             return networkRes;
           }
+          return networkRes;
         } catch {}
+
+        // Offline fallback only when network actually failed
+        const offlineHome = await matchShellAsset(cache, ["/index.html", "/"]);
+        if (offlineHome) return offlineHome.clone();
 
         return new Response("MusicsAura is running offline", {
           status: 200,
