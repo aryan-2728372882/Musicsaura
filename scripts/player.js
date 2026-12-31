@@ -36,6 +36,45 @@ export function isTVDevice() {
 
 export let isTV = isTVDevice();
 
+// ─── NATIVE ANDROID MEDIA3 EXOPLAYER BRIDGE (ZERO-LIMIT BACKGROUND PLAYBACK) ──
+const nativeBridge = (typeof window !== "undefined" && window.MusicsAuraNative && typeof window.MusicsAuraNative.setQueueAndPlay === "function")
+  ? window.MusicsAuraNative
+  : null;
+const isNativeApp = !!nativeBridge;
+const nativeState = {
+  isPlaying: false,
+  isBuffering: false,
+  currentTime: 0,
+  duration: 0,
+  currentIndex: 0,
+  currentId: ""
+};
+
+if (typeof window !== "undefined") {
+  window.__onNativePlayerState = (jsonStr) => {
+    try {
+      const s = typeof jsonStr === "string" ? JSON.parse(jsonStr) : jsonStr;
+      if (!s) return;
+      nativeState.isPlaying = !!s.isPlaying;
+      nativeState.isBuffering = !!s.isBuffering;
+      nativeState.currentTime = Number.isFinite(s.currentTime) ? s.currentTime : 0;
+      nativeState.duration = Number.isFinite(s.duration) ? s.duration : 0;
+      if (Number.isInteger(s.currentIndex) && s.currentIndex >= 0 && s.currentIndex < playlist.length) {
+        const changedTrack = s.currentIndex !== currentIndex;
+        nativeState.currentIndex = s.currentIndex;
+        currentIndex = s.currentIndex;
+        if (changedTrack || !currentSong) {
+          currentSong = playlist[currentIndex] || currentSong;
+        }
+      }
+      isBuffering = nativeState.isBuffering;
+      userPaused = !nativeState.isPlaying && !nativeState.isBuffering;
+      if (typeof updateUI === "function") updateUI();
+      if (typeof updateProgress === "function") updateProgress();
+    } catch {}
+  };
+}
+
 if (typeof navigator !== "undefined" && "audioSession" in navigator) {
   try {
     navigator.audioSession.type = "playback";
@@ -832,7 +871,8 @@ function updateUI() {
       playBtnIcon.textContent = "refresh";
       if (playBtnEl) playBtnEl.classList.add("is-buffering");
     } else {
-      playBtnIcon.textContent = (!activeDeck.paused && !userPaused && !wasInterruptedBySystem) ? "pause" : "play_arrow";
+      const playingNow = isNativeApp ? nativeState.isPlaying : (!activeDeck.paused && !userPaused && !wasInterruptedBySystem);
+      playBtnIcon.textContent = playingNow ? "pause" : "play_arrow";
       if (playBtnEl) playBtnEl.classList.remove("is-buffering");
     }
   }
@@ -863,8 +903,8 @@ let isAppHidden = false;
 
 function updateProgress() {
   if (isSeeking || isAppHidden) return;
-  const cur = activeDeck.currentTime || 0;
-  const dur = activeDeck.duration || 0;
+  const cur = isNativeApp ? nativeState.currentTime : (activeDeck.currentTime || 0);
+  const dur = isNativeApp ? nativeState.duration : (activeDeck.duration || 0);
 
   if (currentTimeEl) currentTimeEl.textContent = formatTime(cur);
   if (durationEl)    durationEl.textContent    = formatTime(dur);
@@ -2549,10 +2589,10 @@ export const player = {
   getState() {
     return {
       currentSong,
-      isPlaying: !activeDeck.paused,
-      isBuffering,
-      currentTime: activeDeck.currentTime || 0,
-      duration: activeDeck.duration || 0,
+      isPlaying: isNativeApp ? nativeState.isPlaying : !activeDeck.paused,
+      isBuffering: isNativeApp ? nativeState.isBuffering : isBuffering,
+      currentTime: isNativeApp ? nativeState.currentTime : (activeDeck.currentTime || 0),
+      duration: isNativeApp ? nativeState.duration : (activeDeck.duration || 0),
       playlist,
       currentIndex,
       userQueue: [...userQueue],
@@ -2706,6 +2746,35 @@ export const player = {
       currentIndex = index;
     }
 
+    if (isNativeApp) {
+      const qList = playlist.length ? playlist : [song];
+      const safeIdx = clamp(currentIndex, 0, Math.max(0, qList.length - 1));
+      const payload = qList.map((t) => ({
+        id: t.id || t.link,
+        title: t.title || "MusicsAura Track",
+        artist: t.artist || "MusicsAura",
+        genre: t.genre || "hindi",
+        link: normalizeUrl(t.link),
+        thumbnail: t.thumbnail || ""
+      }));
+      currentSong = qList[safeIdx] || song;
+      userPaused = false;
+      isBuffering = true;
+      nativeState.isBuffering = true;
+      nativeState.currentTime = 0;
+      nativeBridge.setQueueAndPlay(JSON.stringify(payload), safeIdx, true);
+      nativeBridge.setRepeatMode(repeatMode);
+      nativeBridge.setShuffle(isShuffle);
+      nativeBridge.setVolume(masterVolume);
+      nativeBridge.setPlaybackSpeed(playbackRate);
+      updateUI();
+      flushStatsToFirebase().catch(() => {});
+      hasRecordedStat = false;
+      accumulatedPlaySec = 0;
+      playSessionStart = Date.now();
+      return;
+    }
+
     // Apple Music Equal-Power DJ Crossfade Transition on song selection when already playing in foreground
     const canCrossfadeOnSelect = !isTV && !document.hidden && !isAppHidden && !needPostCallReset && crossfadeSeconds > 0 && !activeDeck.paused && activeDeck.currentTime > 0.8;
     if (canCrossfadeOnSelect) {
@@ -2814,6 +2883,15 @@ export const player = {
   },
 
   async play() {
+    if (isNativeApp) {
+      if (!currentSong && playlist.length > 0) {
+        return player.playSong(playlist[currentIndex], playlist, currentIndex, true);
+      }
+      userPaused = false;
+      nativeBridge.play();
+      updateUI();
+      return;
+    }
     if (wasInterruptedBySystem || needsSinkResetAfterCall || routeChangedDuringInterruption) {
       userPaused = false;
       return resumeAfterInterruption();
@@ -2862,6 +2940,12 @@ export const player = {
   },
 
   pause() {
+    if (isNativeApp) {
+      userPaused = true;
+      nativeBridge.pause();
+      updateUI();
+      return;
+    }
     userPaused = true;
     wasInterruptedBySystem = false;
     interruptedTrack = null;
@@ -2894,6 +2978,11 @@ export const player = {
   },
 
   togglePlay() {
+    if (isNativeApp) {
+      if (nativeState.isPlaying) player.pause();
+      else player.play();
+      return;
+    }
     if (activeDeck.paused) {
       player.play();
     } else {
@@ -2902,6 +2991,10 @@ export const player = {
   },
 
   next(isAuto = false) {
+    if (isNativeApp) {
+      nativeBridge.next();
+      return;
+    }
     if (!playlist.length && !userQueue.length) return;
     if (!isAuto) {
       userPaused = false;
@@ -2947,6 +3040,10 @@ export const player = {
   },
 
   prev() {
+    if (isNativeApp) {
+      nativeBridge.prev();
+      return;
+    }
     userPaused = false;
     if (activeDeck.currentTime > 3.5) {
       activeDeck.currentTime = 0;
@@ -2960,6 +3057,14 @@ export const player = {
   },
 
   seek(seconds) {
+    if (isNativeApp) {
+      const dur = nativeState.duration || 0;
+      const clamped = dur > 0 ? clamp(seconds, 0, dur) : Math.max(0, seconds);
+      nativeBridge.seek(clamped);
+      nativeState.currentTime = clamped;
+      updateProgress();
+      return;
+    }
     if (!Number.isFinite(activeDeck.duration) || activeDeck.duration <= 0) return;
     cancelAnyTransition();
     activeDeck.volume = masterVolume;
@@ -2985,6 +3090,9 @@ export const player = {
 
   setVolume(vol) {
     masterVolume = clamp(vol, 0, 1);
+    if (isNativeApp) {
+      nativeBridge.setVolume(masterVolume);
+    }
     if (!isTransitioning) {
       activeDeck.volume = masterVolume;
       standbyDeck.volume = masterVolume;
@@ -3053,6 +3161,9 @@ export const player = {
 
   setPlaybackSpeed(speed) {
     playbackRate = clamp(parseFloat(speed) || 1.0, 0.5, 2.0);
+    if (isNativeApp) {
+      nativeBridge.setPlaybackSpeed(playbackRate);
+    }
     activeDeck.playbackRate = playbackRate;
     standbyDeck.playbackRate = playbackRate;
     localStorage.setItem(SPEED_STORAGE_KEY, String(playbackRate));
@@ -3129,6 +3240,9 @@ export const player = {
     else if (repeatMode === "all") repeatMode = "one";
     else repeatMode = "off";
 
+    if (isNativeApp) {
+      nativeBridge.setRepeatMode(repeatMode);
+    }
     updateUI();
     armStandbyDeck();
     player.showToast(
@@ -3152,6 +3266,9 @@ export const player = {
         currentIndex = playlist.findIndex((s) => (s.id || s.link) === (currentSong.id || currentSong.link));
         if (currentIndex < 0) currentIndex = 0;
       }
+    }
+    if (isNativeApp) {
+      nativeBridge.setShuffle(isShuffle);
     }
     updateUI();
     armStandbyDeck();

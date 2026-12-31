@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.MusicsAura" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">#07070e</item>
+        <item name="android:statusBarColor">#07070e</item>
+        <item name="android:navigationBarColor">#07070e</item>
+    </style>
+</resources>
