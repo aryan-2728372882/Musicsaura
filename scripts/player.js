@@ -301,9 +301,9 @@ function teardownWebAudio() {
 }
 
 function connectDecksToAudioContext() {
-  // NEVER attach createMediaElementSource while AudioContext is suspended/interrupted:
-  // wiring <audio> into a non-running AudioContext silences earbuds while currentTime advances.
-  if (isTV || !isDspActive() || !audioCtx || !subBassFilter || audioCtx.state !== "running") return;
+  // NEVER attach createMediaElementSource while AudioContext is suspended/interrupted or screen is locked:
+  // wiring <audio> into a non-running AudioContext silences earbuds/speaker while currentTime advances.
+  if (isTV || !isDspActive() || !audioCtx || !subBassFilter || audioCtx.state !== "running" || document.hidden) return;
 
   if (!sourceA && deckA && !deckA._hasMediaSource && canAttachMediaElementSource(deckA)) {
     try {
@@ -1358,8 +1358,10 @@ function finalizeTransitionImmediately() {
 // ─── APPLE MUSIC EQUAL-POWER CROSSFADE & GAPLESS ENGINE ───────────
 // Equal-Power Sine/Cosine Curve: Constant acoustic energy: cos²(p*π/2) + sin²(p*π/2) = 1
 async function triggerDeckTransition(fadeSec = 0, forcedNextSong = null, forcedNextIndex = null, forcedNextPlaylist = null, forcedNextGenre = null, forcedIsUserQueue = false) {
-  if (isTV) {
-    // Smart TV Single-Decoder Architecture: Direct track swap without concurrent dual-stream contention
+  if (isTV || document.hidden || isAppHidden) {
+    // Android 17 Lockscreen / Background & Smart TV Single-Deck Architecture:
+    // Reuse the EXACT SAME activeDeck that already owns the live OS AudioTrack & MediaSession
+    // so next songs ALWAYS play audibly in earbuds/speaker without waiting for screen unlock.
     const target = forcedNextSong || getNextTrackCandidate()?.song;
     if (!target) {
       player.pause();
@@ -2335,8 +2337,10 @@ function bindDeckEvents(deck) {
         standbyDeck.preload = "auto";
       }
 
-      // ── APPLE MUSIC EQUAL-POWER CROSSFADE TRIGGER ──
-      if (fadeSec >= 1.0 && remaining <= fadeSec && cur >= (dur * 0.5) && remaining > 0.05) {
+      // ── APPLE MUSIC EQUAL-POWER CROSSFADE TRIGGER (foreground only) ──
+      // While screen is locked (document.hidden / isAppHidden), let the current song play cleanly
+      // to completion and advance on the SAME live activeDeck via 'ended' so Android 17 never mutes audio.
+      if (!document.hidden && !isAppHidden && fadeSec >= 1.0 && remaining <= fadeSec && cur >= (dur * 0.5) && remaining > 0.05) {
         if (transitionTriggeredForSongId !== songKey) {
           transitionTriggeredForSongId = songKey;
           triggerDeckTransition(fadeSec);
@@ -2427,13 +2431,15 @@ function bindDeckEvents(deck) {
       return;
     }
 
-    // GAPLESS BACKUP: If standby deck is armed and ready, transition INSTANTLY with 0ms silence
-    if (standbySong && standbyDeck.src && standbyDeck.readyState >= 2) {
+    // GAPLESS BACKUP: Only swap to standbyDeck when screen is ON (foreground).
+    // When screen is locked (Android 17), reuse the exact same live activeDeck via player.next(true)
+    // so earbuds/speaker keep playing audibly without needing to unlock the screen.
+    if (!document.hidden && !isAppHidden && standbySong && standbyDeck.src && standbyDeck.readyState >= 2) {
       finalizeTransition(activeDeck, standbyDeck, standbySong, standbyIndex, transitioningTargetPlaylist, transitioningTargetGenre, standbyIsUserQueue);
       return;
     }
 
-    // Standard advance
+    // Standard advance (same-deck handoff while locked)
     player.next(true);
   });
 
@@ -2700,8 +2706,8 @@ export const player = {
       currentIndex = index;
     }
 
-    // Apple Music Equal-Power DJ Crossfade Transition on song selection when already playing
-    const canCrossfadeOnSelect = !isTV && !needPostCallReset && crossfadeSeconds > 0 && !activeDeck.paused && activeDeck.currentTime > 0.8;
+    // Apple Music Equal-Power DJ Crossfade Transition on song selection when already playing in foreground
+    const canCrossfadeOnSelect = !isTV && !document.hidden && !isAppHidden && !needPostCallReset && crossfadeSeconds > 0 && !activeDeck.paused && activeDeck.currentTime > 0.8;
     if (canCrossfadeOnSelect) {
       const mixDuration = Math.min(crossfadeSeconds, 2.0);
       triggerDeckTransition(mixDuration, song, currentIndex, playlistContext);
@@ -2911,7 +2917,7 @@ export const player = {
     const candidate = getNextTrackCandidate();
     if (!candidate || !candidate.song) return;
 
-    const canFade = !needsSinkResetAfterCall && !routeChangedDuringInterruption && !activeDeck.paused && activeDeck.currentTime > 1.0 && crossfadeSeconds > 0 && !isTransitioning;
+    const canFade = !document.hidden && !isAppHidden && !needsSinkResetAfterCall && !routeChangedDuringInterruption && !activeDeck.paused && activeDeck.currentTime > 1.0 && crossfadeSeconds > 0 && !isTransitioning;
 
     if (candidate.isUserQueue) {
       const queuedSong = userQueue.shift();
